@@ -23,7 +23,13 @@
   const COUNTDOWN_TICK_MS = 15 * 1000;
   const EXPIRY_REFETCH_COOLDOWN_MS = 15 * 1000;
   const PARTIAL_DIVERGENCE_MS = 60 * 1000;
+  const FETCH_TIMEOUT_MS = 10 * 1000;
+  const POST_REPLY_LOCAL_DEDUP_MS = 4 * 1000;
   const USAGE_PATH_RE = /^(?:\/u\/\d+)?\/usage(?:\/|$)/i;
+  const MIN_PLAUSIBLE_EPOCH_MS = Date.UTC(2020, 0, 1);
+  const MAX_PLAUSIBLE_EPOCH_MS = Date.UTC(2100, 0, 1);
+  const PRELOAD_SHORT_TYPE = "GXU_FIVE_HOURLY";
+  const PRELOAD_WEEKLY_TYPE = "GXU_WEEKLY";
 
   const TRUSTED_SOURCES = {
     usage_api: true,
@@ -39,14 +45,27 @@
   let isStreaming = false;
   let reqCounter = 0;
   let lastExpiryFetchAt = 0;
+  const INSTANCE_ID =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2, 10) +
+        "_" +
+        Math.random().toString(36).slice(2, 10);
+
   const pendingRequests = new Map();
   let postReplyTimers = [];
+  let postReplyCycleSeq = 0;
+  let activePostReplyCycle = null;
 
-  // Usage-page DOM calibration state
+  // Usage-page preload fetch & DOM calibration state
+  let activeUsageFetch = null;
+  let lastUsageFetchStartedAt = 0;
+  let localBackoffUntil = 0;
   let usageDomObserver = null;
   let usageScanTimer = null;
   let lastUsageFingerprint = null;
   let lastObservedPath = location.pathname;
+  let lastObservedAuth = getAuthIndex();
 
   // Theme state
   let currentTheme = null;
@@ -163,21 +182,658 @@
     return 0;
   }
 
+  function getWindowObservedTimestamp(win) {
+    if (!win || typeof win !== "object") return 0;
+    if (typeof win.observedAt === "number" && Number.isFinite(win.observedAt) && win.observedAt > 0) {
+      return win.observedAt;
+    }
+    return getWindowDataTimestamp(win);
+  }
+
   function classifyWindowForDisplay(win, nowMs) {
     if (!win) {
-      return { status: "missing", availPct: null, win: null, dataTs: 0 };
+      return { status: "missing", availPct: null, win: null, dataTs: 0, obsTs: 0 };
     }
     if (isWindowExpired(win, nowMs)) {
-      return { status: "expired", availPct: null, win, dataTs: getWindowDataTimestamp(win) };
+      return {
+        status: "expired",
+        availPct: null,
+        win,
+        dataTs: getWindowDataTimestamp(win),
+        obsTs: getWindowObservedTimestamp(win)
+      };
     }
     if (!isTrustedWindow(win)) {
-      return { status: "legacy", availPct: null, win, dataTs: 0 };
+      return { status: "legacy", availPct: null, win, dataTs: 0, obsTs: 0 };
     }
     return {
       status: "active",
       availPct: win.availPct,
       win,
-      dataTs: getWindowDataTimestamp(win)
+      dataTs: getWindowDataTimestamp(win),
+      obsTs: getWindowObservedTimestamp(win)
+    };
+  }
+
+  // ---- Read-Only In-Memory /usage Relay Preload HTML Parser ---------------
+  // Parses only <script type="application/json" data-bg3-relay-preload> blocks
+  // from same-origin GET /usage HTML without mounting DOM or executing code.
+  function parseStrictFiniteNumber(v) {
+    if (v === null || v === undefined || typeof v === "boolean") return null;
+    if (typeof v === "string" && v.trim() === "") return null;
+    if (typeof v !== "number" && typeof v !== "string") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function parseIsoTimestampMs(val) {
+    if (typeof val !== "string") return null;
+    const trimmed = val.trim();
+    const m = trimmed.match(
+      /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/i
+    );
+    if (!m) return null;
+
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      hour > 23 ||
+      minute > 59 ||
+      second > 59
+    ) {
+      return null;
+    }
+
+    const checkDate = new Date(Date.UTC(year, month - 1, day));
+    if (
+      checkDate.getUTCFullYear() !== year ||
+      checkDate.getUTCMonth() !== month - 1 ||
+      checkDate.getUTCDate() !== day
+    ) {
+      return null;
+    }
+
+    const frac = m[7] || "";
+    const msPart = frac ? Number(frac.slice(0, 3).padEnd(3, "0")) : 0;
+    const tz = m[8].toUpperCase();
+    let tzOffsetMin = 0;
+    if (tz !== "Z") {
+      const sign = tz[0] === "+" ? 1 : -1;
+      const tzh = Number(tz.slice(1, 3));
+      const tzm = Number(tz.slice(4, 6));
+      if (tzh > 23 || tzm > 59) return null;
+      tzOffsetMin = sign * (tzh * 60 + tzm);
+    }
+
+    const utcMs =
+      Date.UTC(year, month - 1, day, hour, minute, second, msPart) -
+      tzOffsetMin * 60000;
+    if (
+      !Number.isFinite(utcMs) ||
+      utcMs < MIN_PLAUSIBLE_EPOCH_MS ||
+      utcMs > MAX_PLAUSIBLE_EPOCH_MS
+    ) {
+      return null;
+    }
+    return utcMs;
+  }
+
+  function isRelayPreloadJsonScriptTag(attrsStr) {
+    if (!attrsStr || typeof attrsStr !== "string") return false;
+    if (!/(?:^|\s)data-bg3-relay-preload(?:\s*=|\s|$)/i.test(attrsStr)) {
+      return false;
+    }
+    const typeMatch = attrsStr.match(
+      /(?:^|\s)type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i
+    );
+    if (!typeMatch) return false;
+    const rawType = (typeMatch[1] || typeMatch[2] || typeMatch[3] || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    return rawType === "application/json";
+  }
+
+  function extractPreloadServerTimestamp(node, nowMs) {
+    if (!node || typeof node !== "object") return null;
+    const tsKeys = [
+      "lastUpdatedAt",
+      "updatedAt",
+      "lastUpdatedTime",
+      "asOf",
+      "generatedAt"
+    ];
+    for (let i = 0; i < tsKeys.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(node, tsKeys[i])) {
+        const ms = parseIsoTimestampMs(node[tsKeys[i]]);
+        if (ms !== null && ms <= nowMs + 60 * 1000) {
+          return ms;
+        }
+      }
+    }
+    return null;
+  }
+
+  const MAX_PRELOAD_SCRIPTS = 256;
+  const MAX_PRELOAD_STREAMS = 64;
+  const MAX_PRELOAD_STREAM_CHUNKS = 256;
+  const MAX_PRELOAD_STREAM_CHARS = 4 * 1024 * 1024;
+  const DEFAULT_PRELOAD_STREAM_KEY = "__default__";
+  const PRELOAD_STREAM_ID_KEYS = [
+    "streamId",
+    "stream_id",
+    "preloadId",
+    "preload_id",
+    "requestId",
+    "request_id",
+    "channelId",
+    "channel_id",
+    "streamKey",
+    "stream_key",
+    "stream",
+    "channel",
+    "id"
+  ];
+  const PRELOAD_START_KINDS = {
+    start: true,
+    begin: true,
+    open: true,
+    reset: true
+  };
+  const PRELOAD_COMPLETE_KINDS = {
+    complete: true,
+    end: true,
+    done: true,
+    close: true,
+    finish: true
+  };
+  const PRELOAD_ERROR_KINDS = {
+    error: true,
+    abort: true,
+    aborted: true,
+    cancel: true,
+    cancelled: true,
+    fail: true,
+    failed: true
+  };
+
+  function extractPreloadStreamId(obj) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    for (let i = 0; i < PRELOAD_STREAM_ID_KEYS.length; i++) {
+      const k = PRELOAD_STREAM_ID_KEYS[i];
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      const val = obj[k];
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed) return "s:" + trimmed;
+      } else if (typeof val === "number" && Number.isFinite(val)) {
+        return "n:" + String(val);
+      }
+    }
+    return null;
+  }
+
+  function createPreloadStreamState() {
+    return {
+      parts: [],
+      totalChars: 0,
+      started: false,
+      depth: 0,
+      stack: [],
+      inString: false,
+      escape: false,
+      closed: false,
+      overflow: false,
+      corrupted: false
+    };
+  }
+
+  function resetPreloadStreamState(stream) {
+    stream.parts = [];
+    stream.totalChars = 0;
+    stream.started = false;
+    stream.depth = 0;
+    stream.stack = [];
+    stream.inString = false;
+    stream.escape = false;
+    stream.closed = false;
+    stream.overflow = false;
+    stream.corrupted = false;
+  }
+
+  function isJsonWhitespaceCode(code) {
+    return code === 32 || code === 9 || code === 10 || code === 13;
+  }
+
+  function appendPreloadStringChunk(stream, rawChunk, poolBatches, nowMs) {
+    if (stream.overflow || stream.corrupted) return;
+
+    let scanStart = 0;
+    if (!stream.started) {
+      while (
+        scanStart < rawChunk.length &&
+        isJsonWhitespaceCode(rawChunk.charCodeAt(scanStart))
+      ) {
+        scanStart++;
+      }
+      if (scanStart >= rawChunk.length) {
+        // Pure whitespace outside any open stream is a safe no-op.
+        return;
+      }
+      const firstChar = rawChunk.charAt(scanStart);
+      if (firstChar !== "{" && firstChar !== "[") {
+        // Cannot start a JSON object or array root; reject without poisoning subsequent events.
+        return;
+      }
+    }
+
+    if (
+      stream.parts.length + 1 > MAX_PRELOAD_STREAM_CHUNKS ||
+      stream.totalChars + rawChunk.length > MAX_PRELOAD_STREAM_CHARS
+    ) {
+      resetPreloadStreamState(stream);
+      stream.overflow = true;
+      return;
+    }
+
+    stream.parts.push(rawChunk);
+    stream.totalChars += rawChunk.length;
+
+    for (let i = scanStart; i < rawChunk.length; i++) {
+      const ch = rawChunk.charAt(i);
+      if (stream.inString) {
+        if (stream.escape) {
+          stream.escape = false;
+        } else if (ch === "\\") {
+          stream.escape = true;
+        } else if (ch === '"') {
+          stream.inString = false;
+        }
+        continue;
+      }
+
+      if (stream.closed) {
+        if (!isJsonWhitespaceCode(rawChunk.charCodeAt(i))) {
+          stream.corrupted = true;
+          break;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        stream.inString = true;
+      } else if (ch === "{") {
+        stream.started = true;
+        stream.depth++;
+        stream.stack.push("}");
+      } else if (ch === "[") {
+        stream.started = true;
+        stream.depth++;
+        stream.stack.push("]");
+      } else if (ch === "}" || ch === "]") {
+        if (
+          stream.stack.length === 0 ||
+          stream.stack[stream.stack.length - 1] !== ch
+        ) {
+          stream.corrupted = true;
+          break;
+        }
+        stream.stack.pop();
+        stream.depth--;
+        if (stream.depth === 0) {
+          stream.closed = true;
+        }
+      }
+    }
+
+    if (stream.corrupted) {
+      if (stream.parts.length === 1) {
+        // Single self-corrupted chunk should not swallow later independent valid events.
+        resetPreloadStreamState(stream);
+      } else {
+        stream.parts = [];
+        stream.totalChars = 0;
+      }
+      return;
+    }
+
+    if (stream.closed) {
+      const joined =
+        stream.parts.length === 1 ? stream.parts[0] : stream.parts.join("");
+      resetPreloadStreamState(stream);
+      let parsedChunk = null;
+      try {
+        parsedChunk = JSON.parse(joined);
+      } catch (_) {
+        parsedChunk = null;
+      }
+      if (parsedChunk && typeof parsedChunk === "object") {
+        collectUsageInfoPoolsFromChunk(parsedChunk, poolBatches, nowMs);
+      }
+    }
+  }
+
+  function collectUsageInfoPoolsFromChunk(root, outPools, nowMs) {
+    if (!root || typeof root !== "object") return;
+    const seen = new Set();
+    const stack = [{ node: root, depth: 0 }];
+
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const node = cur.node;
+      const depth = cur.depth;
+      if (!node || typeof node !== "object" || depth > 16 || seen.has(node)) {
+        continue;
+      }
+      seen.add(node);
+
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i--) {
+          if (node[i] && typeof node[i] === "object") {
+            stack.push({ node: node[i], depth: depth + 1 });
+          }
+        }
+        continue;
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(node, "getUsageInfo") &&
+        node.getUsageInfo &&
+        typeof node.getUsageInfo === "object" &&
+        !Array.isArray(node.getUsageInfo) &&
+        Array.isArray(node.getUsageInfo.pools)
+      ) {
+        outPools.push({
+          pools: node.getUsageInfo.pools,
+          serverDataUpdatedAt: extractPreloadServerTimestamp(
+            node.getUsageInfo,
+            nowMs
+          )
+        });
+      }
+
+      const keys = Object.keys(node);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const val = node[keys[i]];
+        if (val && typeof val === "object") {
+          stack.push({ node: val, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  function collectEventsArrays(root, outEvents) {
+    if (!root || typeof root !== "object") return;
+    const seen = new Set();
+    const stack = [{ node: root, depth: 0, streamId: null }];
+
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const node = cur.node;
+      const depth = cur.depth;
+      if (!node || typeof node !== "object" || depth > 6 || seen.has(node)) {
+        continue;
+      }
+      seen.add(node);
+
+      if (Array.isArray(node)) {
+        // Push in reverse so LIFO stack pop preserves exact document/source order.
+        for (let i = node.length - 1; i >= 0; i--) {
+          if (node[i] && typeof node[i] === "object") {
+            stack.push({ node: node[i], depth: depth + 1, streamId: cur.streamId });
+          }
+        }
+        continue;
+      }
+
+      const ownStreamId = extractPreloadStreamId(node);
+      const effectiveStreamId = ownStreamId !== null ? ownStreamId : cur.streamId;
+
+      if (Array.isArray(node.events)) {
+        outEvents.push({
+          events: node.events,
+          streamId: effectiveStreamId
+        });
+      }
+      const keys = Object.keys(node);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        if (keys[i] === "events") continue;
+        const val = node[keys[i]];
+        if (val && typeof val === "object") {
+          stack.push({
+            node: val,
+            depth: depth + 1,
+            streamId: effectiveStreamId
+          });
+        }
+      }
+    }
+  }
+
+  function resolvePreloadCandidates(candidates, nowMs) {
+    if (!candidates || candidates.length === 0) {
+      return { win: null, conflict: false };
+    }
+
+    // Collapse agreeing duplicates (same usedPct & compatible resetsAt)
+    const groups = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      let merged = false;
+      for (let j = 0; j < groups.length; j++) {
+        const g = groups[j];
+        const samePct = Math.abs(g.usedPct - c.usedPct) < 1e-6;
+        const resetCompatible =
+          g.resetsAt === null ||
+          c.resetsAt === null ||
+          Math.abs(g.resetsAt - c.resetsAt) <= 120 * 1000;
+        if (samePct && resetCompatible) {
+          if (g.resetsAt === null && c.resetsAt !== null) {
+            g.resetsAt = c.resetsAt;
+          }
+          if (
+            c.serverDataUpdatedAt !== null &&
+            (g.serverDataUpdatedAt === null ||
+              c.serverDataUpdatedAt > g.serverDataUpdatedAt)
+          ) {
+            g.serverDataUpdatedAt = c.serverDataUpdatedAt;
+          }
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        groups.push(Object.assign({}, c));
+      }
+    }
+
+    if (groups.length === 1) {
+      return { win: groups[0], conflict: false };
+    }
+
+    // Multiple conflicting candidates: only resolve if there is a reliable timestamp basis.
+    const allHaveServerTs = groups.every(
+      (g) => typeof g.serverDataUpdatedAt === "number" && g.serverDataUpdatedAt > 0
+    );
+    if (allHaveServerTs) {
+      groups.sort((a, b) => b.serverDataUpdatedAt - a.serverDataUpdatedAt);
+      if (groups[0].serverDataUpdatedAt > groups[1].serverDataUpdatedAt) {
+        return { win: groups[0], conflict: false };
+      }
+    }
+
+    const unexpired = groups.filter(
+      (g) => typeof g.resetsAt === "number" && g.resetsAt > nowMs
+    );
+    const expired = groups.filter(
+      (g) => typeof g.resetsAt === "number" && g.resetsAt <= nowMs
+    );
+    if (unexpired.length === 1 && expired.length === groups.length - 1) {
+      return { win: unexpired[0], conflict: false };
+    }
+
+    // Ambiguous conflict without reliable time basis: refuse to guess.
+    return { win: null, conflict: true };
+  }
+
+  function extractUsageFromPreloadHtml(htmlText, nowMs) {
+    if (typeof htmlText !== "string" || !htmlText) {
+      return { short: null, weekly: null, conflict: false, observedAt: nowMs, serverDataUpdatedAt: null };
+    }
+    if (htmlText.indexOf("data-bg3-relay-preload") === -1) {
+      return { short: null, weekly: null, conflict: false, observedAt: nowMs, serverDataUpdatedAt: null };
+    }
+
+    const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+    const poolBatches = [];
+    const streamsByKey = new Map();
+    let scriptCount = 0;
+    let match;
+
+    function getStreamState(streamKey) {
+      let s = streamsByKey.get(streamKey);
+      if (!s) {
+        if (streamsByKey.size >= MAX_PRELOAD_STREAMS) return null;
+        s = createPreloadStreamState();
+        streamsByKey.set(streamKey, s);
+      }
+      return s;
+    }
+
+    while ((match = scriptRe.exec(htmlText)) !== null) {
+      if (!isRelayPreloadJsonScriptTag(match[1])) continue;
+      if (++scriptCount > MAX_PRELOAD_SCRIPTS) break;
+      const rawJson = (match[2] || "").trim();
+      if (!rawJson) continue;
+      let parsedScript;
+      try {
+        parsedScript = JSON.parse(rawJson);
+      } catch (_) {
+        continue;
+      }
+
+      const eventContainers = [];
+      collectEventsArrays(parsedScript, eventContainers);
+
+      for (let i = 0; i < eventContainers.length; i++) {
+        const container = eventContainers[i];
+        const events = container.events;
+        const containerStreamId = container.streamId;
+
+        for (let j = 0; j < events.length; j++) {
+          const ev = events[j];
+          if (!ev || typeof ev !== "object" || Array.isArray(ev)) continue;
+
+          const kind =
+            typeof ev.kind === "string" ? ev.kind.trim().toLowerCase() : "";
+          if (!kind) continue;
+
+          const evStreamId = extractPreloadStreamId(ev);
+          const streamKey =
+            evStreamId !== null
+              ? evStreamId
+              : containerStreamId !== null
+                ? containerStreamId
+                : DEFAULT_PRELOAD_STREAM_KEY;
+
+          if (PRELOAD_START_KINDS[kind] || PRELOAD_ERROR_KINDS[kind] || PRELOAD_COMPLETE_KINDS[kind]) {
+            const existingStream = streamsByKey.get(streamKey);
+            if (existingStream) {
+              // Any completed root JSON value was already parsed and flushed on close;
+              // any remaining buffer here is incomplete, corrupted, or overflowed and must be discarded.
+              resetPreloadStreamState(existingStream);
+            }
+            continue;
+          }
+
+          if (kind !== "chunk") continue;
+
+          const stream = getStreamState(streamKey);
+          if (!stream) continue;
+
+          if (typeof ev.chunk === "string") {
+            appendPreloadStringChunk(stream, ev.chunk, poolBatches, nowMs);
+          } else if (ev.chunk && typeof ev.chunk === "object") {
+            if (stream.started || stream.corrupted || stream.overflow) {
+              resetPreloadStreamState(stream);
+            }
+            collectUsageInfoPoolsFromChunk(ev.chunk, poolBatches, nowMs);
+          } else if (stream.started) {
+            // Missing or invalid chunk inside an open string stream marks it incomplete.
+            resetPreloadStreamState(stream);
+            stream.corrupted = true;
+          }
+        }
+      }
+    }
+
+    const shortCandidates = [];
+    const weeklyCandidates = [];
+
+    for (let i = 0; i < poolBatches.length; i++) {
+      const batch = poolBatches[i];
+      const pools = batch.pools;
+      for (let j = 0; j < pools.length; j++) {
+        const pool = pools[j];
+        if (!pool || typeof pool !== "object" || Array.isArray(pool)) continue;
+
+        let kind = null;
+        if (pool.poolType === PRELOAD_SHORT_TYPE) kind = "short";
+        else if (pool.poolType === PRELOAD_WEEKLY_TYPE) kind = "weekly";
+        else continue;
+
+        if (!Object.prototype.hasOwnProperty.call(pool, "percentageUsed")) {
+          continue;
+        }
+        const ratio = parseStrictFiniteNumber(pool.percentageUsed);
+        // Official getUsageInfo.pools percentageUsed is verified [0, 1] ratio only.
+        if (ratio === null || ratio < 0 || ratio > 1) continue;
+
+        const usedPct = Number((ratio * 100).toPrecision(12));
+        const rawReset =
+          pool.gxu && typeof pool.gxu === "object"
+            ? pool.gxu.windowRefreshesAt
+            : null;
+        const resetsAt = parseIsoTimestampMs(rawReset);
+        const poolServerTs =
+          extractPreloadServerTimestamp(pool, nowMs) || batch.serverDataUpdatedAt;
+
+        const candidate = {
+          usedPct,
+          resetsAt,
+          serverDataUpdatedAt: poolServerTs
+        };
+        if (kind === "short") shortCandidates.push(candidate);
+        else weeklyCandidates.push(candidate);
+      }
+    }
+
+    const shortRes = resolvePreloadCandidates(shortCandidates, nowMs);
+    const weeklyRes = resolvePreloadCandidates(weeklyCandidates, nowMs);
+
+    const serverTimestamps = [];
+    if (shortRes.win && shortRes.win.serverDataUpdatedAt) {
+      serverTimestamps.push(shortRes.win.serverDataUpdatedAt);
+    }
+    if (weeklyRes.win && weeklyRes.win.serverDataUpdatedAt) {
+      serverTimestamps.push(weeklyRes.win.serverDataUpdatedAt);
+    }
+
+    return {
+      short: shortRes.win,
+      weekly: weeklyRes.win,
+      conflict: Boolean(shortRes.conflict || weeklyRes.conflict),
+      observedAt: nowMs,
+      serverDataUpdatedAt:
+        serverTimestamps.length > 0 ? Math.max.apply(null, serverTimestamps) : null
     };
   }
 
@@ -680,10 +1336,97 @@
     };
   }
 
+  function clearPostReplyTimers() {
+    for (let i = 0; i < postReplyTimers.length; i++) {
+      clearTimeout(postReplyTimers[i]);
+    }
+    postReplyTimers = [];
+  }
+
+  function captureQuotaSnapshot(quota, nowMs) {
+    if (!quota || typeof quota !== "object") {
+      return {
+        hasBoth: false,
+        shortUsedPct: null,
+        shortResetsAt: null,
+        weeklyUsedPct: null,
+        weeklyResetsAt: null
+      };
+    }
+    const sInfo = classifyWindowForDisplay(quota.short, nowMs);
+    const wInfo = classifyWindowForDisplay(quota.weekly, nowMs);
+    return {
+      hasBoth: sInfo.status === "active" && wInfo.status === "active",
+      shortUsedPct: sInfo.status === "active" ? sInfo.win.usedPct : null,
+      shortResetsAt: sInfo.status === "active" ? sInfo.win.resetsAt : null,
+      weeklyUsedPct: wInfo.status === "active" ? wInfo.win.usedPct : null,
+      weeklyResetsAt: wInfo.status === "active" ? wInfo.win.resetsAt : null
+    };
+  }
+
+  function isSameResetMs(a, b) {
+    if (a === null && b === null) return true;
+    if (typeof a === "number" && typeof b === "number") {
+      return Math.abs(a - b) <= 120 * 1000;
+    }
+    return false;
+  }
+
+  function hasQuotaChangedFromSnapshot(baseline, quota, nowMs) {
+    const next = captureQuotaSnapshot(quota, nowMs);
+    if (!next.hasBoth) return false;
+    if (!baseline || !baseline.hasBoth) return true;
+    const shortPctChanged =
+      Math.abs(next.shortUsedPct - baseline.shortUsedPct) >= 1e-6;
+    const weeklyPctChanged =
+      Math.abs(next.weeklyUsedPct - baseline.weeklyUsedPct) >= 1e-6;
+    const shortResetChanged = !isSameResetMs(
+      next.shortResetsAt,
+      baseline.shortResetsAt
+    );
+    const weeklyResetChanged = !isSameResetMs(
+      next.weeklyResetsAt,
+      baseline.weeklyResetsAt
+    );
+    return (
+      shortPctChanged ||
+      weeklyPctChanged ||
+      shortResetChanged ||
+      weeklyResetChanged
+    );
+  }
+
+  function maybeSatisfyPostReplyCycle(quota, hasBothIncomingWindows, nowMs, cycleId) {
+    if (!activePostReplyCycle || activePostReplyCycle.satisfied) return;
+    if (activePostReplyCycle.authuser !== getAuthIndex()) return;
+    if (
+      cycleId !== undefined &&
+      cycleId !== null &&
+      activePostReplyCycle.id !== cycleId
+    ) {
+      return;
+    }
+    if (!hasBothIncomingWindows) return;
+    if (hasQuotaChangedFromSnapshot(activePostReplyCycle.baseline, quota, nowMs)) {
+      activePostReplyCycle.satisfied = true;
+      clearPostReplyTimers();
+    }
+  }
+
   function forwardUsageCalibration(payload) {
     const authuser =
       payload.authuser !== undefined ? Number(payload.authuser) : getAuthIndex();
     if (authuser !== getAuthIndex()) return;
+
+    const validSentAt =
+      typeof payload.sentAt === "number" &&
+      Number.isFinite(payload.sentAt) &&
+      payload.sentAt > 0
+        ? payload.sentAt
+        : null;
+    const hasBothIncoming = Boolean(payload.short && payload.weekly);
+    const cycleId =
+      payload.postReplyCycleId !== undefined ? payload.postReplyCycleId : null;
 
     safeSendMessage(
       {
@@ -692,9 +1435,17 @@
         authPrefix:
           payload.authPrefix !== undefined ? payload.authPrefix : getAuthPrefix(),
         source: payload.source || "usage_dom",
+        fetchVerified: Boolean(payload.fetchVerified),
+        sentAt: validSentAt,
+        reqId: payload.reqId || null,
+        leaseToken: payload.leaseToken || null,
         short: payload.short || null,
         weekly: payload.weekly || null,
         observedAt: payload.observedAt || Date.now(),
+        serverDataUpdatedAt:
+          payload.serverDataUpdatedAt !== undefined
+            ? payload.serverDataUpdatedAt
+            : null,
         declaredAgeMs:
           payload.declaredAgeMs !== undefined ? payload.declaredAgeMs : null,
         declaredAgeText:
@@ -702,10 +1453,39 @@
       },
       (res) => {
         if (authuser !== getAuthIndex()) return;
-        if (!res || res.ignored) return;
+        if (!res) {
+          renderUI();
+          return;
+        }
+        if (res.ignored) {
+          if (
+            res.quota &&
+            getQuotaObservedAt(res.quota) > getQuotaObservedAt(currentQuota)
+          ) {
+            currentQuota = res.quota;
+            if (!res.quota.error) {
+              lastError = null;
+            }
+          }
+          renderUI();
+          return;
+        }
         if (res.ok && res.quota) {
-          currentQuota = res.quota;
-          lastError = null;
+          if (isQuotaNotOlderThanCurrent(res.quota)) {
+            currentQuota = res.quota;
+            lastError = null;
+            if (payload.fetchVerified) {
+              localBackoffUntil = 0;
+            }
+          }
+          if (!res.reobservedOnly) {
+            maybeSatisfyPostReplyCycle(
+              res.quota,
+              hasBothIncoming,
+              Date.now(),
+              cycleId
+            );
+          }
           renderUI();
         }
       }
@@ -786,8 +1566,25 @@
   }
 
   function checkRouteChange() {
-    if (location.pathname !== lastObservedPath) {
-      lastObservedPath = location.pathname;
+    const nextPath = location.pathname;
+    const nextAuth = getAuthIndex();
+    if (nextAuth !== lastObservedAuth) {
+      lastObservedAuth = nextAuth;
+      lastObservedPath = nextPath;
+      clearPostReplyTimers();
+      activePostReplyCycle = null;
+      abortActiveUsageFetch("account_changed");
+      currentQuota = null;
+      lastError = null;
+      localBackoffUntil = 0;
+      lastUsageFingerprint = null;
+      syncUsagePageObserver();
+      loadInitialState();
+      requestQuotaFromBridge({ reason: "boot" });
+      return;
+    }
+    if (nextPath !== lastObservedPath) {
+      lastObservedPath = nextPath;
       lastUsageFingerprint = null;
       syncUsagePageObserver();
     }
@@ -982,6 +1779,11 @@
     }
 
     if (lastError !== null) {
+      if (lastError === "rate_limited") {
+        return hasDisplayable
+          ? { text: "请求受限 · 显示上次数据", isWarn: false }
+          : { text: "请求受限 · 稍后重试", isWarn: true };
+      }
       if (lastError === "unclassified_quota") {
         return hasDisplayable
           ? { text: "未识别新数据 · 显示上次数据", isWarn: false }
@@ -1009,16 +1811,20 @@
       };
     }
 
-    const diffBetween = Math.abs(shortInfo.dataTs - weeklyInfo.dataTs);
-    if (diffBetween > PARTIAL_DIVERGENCE_MS) {
+    const obsDiff = Math.abs(shortInfo.obsTs - weeklyInfo.obsTs);
+    if (obsDiff > PARTIAL_DIVERGENCE_MS) {
       return {
         text: "部分更新 · 含上次数据",
         isWarn: false
       };
     }
 
-    const sharedTs = Math.min(shortInfo.dataTs, weeklyInfo.dataTs);
-    return { text: formatRelativeUpdated(sharedTs, nowMs), isWarn: false };
+    const dataDiff = Math.abs(shortInfo.dataTs - weeklyInfo.dataTs);
+    const displayTs =
+      dataDiff > PARTIAL_DIVERGENCE_MS
+        ? Math.max(shortInfo.dataTs, weeklyInfo.dataTs)
+        : Math.min(shortInfo.dataTs, weeklyInfo.dataTs);
+    return { text: formatRelativeUpdated(displayTs, nowMs), isWarn: false };
   }
 
   function formatResetCountdown(info, nowMs, kind, hasAnyDisplayable, isOlderThanSibling) {
@@ -1089,7 +1895,7 @@
     if (!shortExpired && !weeklyExpired) return;
     if (nowMs - lastExpiryFetchAt < EXPIRY_REFETCH_COOLDOWN_MS) return;
     lastExpiryFetchAt = nowMs;
-    requestQuotaFromBridge();
+    requestQuotaFromBridge({ reason: "expiry" });
   }
 
   // ---- Communication with MAIN-world bridge & Background ------------------
@@ -1134,7 +1940,7 @@
     return curObs > 0 && s < curObs;
   }
 
-  function reportErrorToBackground(errorCode, sentAt, authuser) {
+  function reportErrorToBackground(errorCode, sentAt, authuser, extra) {
     const targetAuth = authuser !== undefined ? Number(authuser) : getAuthIndex();
     if (targetAuth !== getAuthIndex()) return;
 
@@ -1142,8 +1948,22 @@
       typeof sentAt === "number" && Number.isFinite(sentAt) && sentAt > 0
         ? sentAt
         : null;
+    const reqId = extra && extra.reqId ? extra.reqId : null;
+    const leaseToken = extra && extra.leaseToken ? extra.leaseToken : null;
+    const retryAfterMs =
+      extra && typeof extra.retryAfterMs === "number" && Number.isFinite(extra.retryAfterMs)
+        ? extra.retryAfterMs
+        : null;
 
     if (validSentAt !== null && isSentBeforeCurrentQuota(validSentAt)) {
+      if (reqId || leaseToken) {
+        safeSendMessage({
+          type: "release_usage_fetch",
+          authuser: targetAuth,
+          reqId,
+          leaseToken
+        });
+      }
       renderUI();
       return;
     }
@@ -1155,10 +1975,17 @@
         type: "quota_error",
         error: errorCode,
         sentAt: validSentAt,
-        authuser: targetAuth
+        authuser: targetAuth,
+        reqId,
+        leaseToken,
+        retryAfterMs
       },
       (res, err) => {
         if (targetAuth !== getAuthIndex()) return;
+
+        if (res && res.backoffMs > 0) {
+          localBackoffUntil = Math.max(localBackoffUntil, Date.now() + res.backoffMs);
+        }
 
         if (res && res.ignored) {
           if (
@@ -1190,29 +2017,410 @@
     );
   }
 
-  function requestQuotaFromBridge() {
-    if (isFetching) return;
-    const sentAt = Date.now();
+  function makeFetchError(code, retryAfterMs) {
+    const err = new Error(code);
+    err.code = code;
+    if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+      err.retryAfterMs = retryAfterMs;
+    }
+    return err;
+  }
+
+  function parseRetryAfterMs(headers) {
+    if (!headers || typeof headers.get !== "function") return null;
+    const raw = headers.get("retry-after");
+    if (!raw) return null;
+    const sec = parseStrictFiniteNumber(raw);
+    if (sec !== null && sec > 0) {
+      return Math.round(sec * 1000);
+    }
+    const dateMs = Date.parse(raw);
+    if (Number.isFinite(dateMs)) {
+      const diff = dateMs - Date.now();
+      return diff > 0 ? diff : null;
+    }
+    return null;
+  }
+
+  function validateUsageResponseUrl(resUrl, expectedAuth) {
+    if (typeof resUrl !== "string" || !resUrl.trim()) {
+      throw makeFetchError("unverified_usage_url");
+    }
+    let finalUrl;
+    try {
+      finalUrl = new URL(resUrl);
+    } catch (_) {
+      throw makeFetchError("unverified_usage_url");
+    }
+
+    if (/accounts\.google\.com/i.test(finalUrl.hostname)) {
+      throw makeFetchError("signed_out");
+    }
+
+    if (finalUrl.origin !== "https://gemini.google.com") {
+      throw makeFetchError("unexpected_redirect");
+    }
+
+    const pathname = finalUrl.pathname || "";
+    let pathAuth = null;
+    if (/^\/usage\/?$/i.test(pathname)) {
+      pathAuth = 0;
+    } else {
+      const accountMatch = pathname.match(/^\/u\/(\d+)\/usage\/?$/i);
+      if (accountMatch) {
+        pathAuth = Number(accountMatch[1]);
+      }
+    }
+
+    if (pathAuth === null || !Number.isInteger(pathAuth)) {
+      throw makeFetchError("unexpected_usage_path");
+    }
+
+    if (pathAuth !== expectedAuth) {
+      throw makeFetchError("account_mismatch");
+    }
+
+    if (finalUrl.searchParams) {
+      finalUrl.searchParams.forEach((value, key) => {
+        if (String(key || "").toLowerCase() !== "authuser") return;
+        const trimmed = String(value || "").trim();
+        if (!trimmed) return;
+        if (!/^\d+$/.test(trimmed) || Number(trimmed) !== expectedAuth) {
+          throw makeFetchError("account_mismatch");
+        }
+      });
+    }
+  }
+
+  function abortActiveUsageFetch(reason) {
+    const state = activeUsageFetch;
+    if (!state) return;
+    activeUsageFetch = null;
+    state.settled = true;
+    state.abortedReason = reason || "aborted";
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    if (state.controller && typeof state.controller.abort === "function") {
+      try {
+        state.controller.abort();
+      } catch (_) {}
+    }
+    if (state.leaseToken) {
+      safeSendMessage({
+        type: "release_usage_fetch",
+        authuser: state.authuser,
+        reqId: state.id,
+        leaseToken: state.leaseToken
+      });
+    }
+    isFetching = pendingRequests.size > 0;
+  }
+
+  function executeUsagePageFetch(fetchState, usageUrl) {
+    if (fetchState.settled || activeUsageFetch !== fetchState) return;
+    if (fetchState.authuser !== getAuthIndex()) {
+      abortActiveUsageFetch("account_changed");
+      renderUI();
+      return;
+    }
+
+    // Strict same-origin & account-path check before issuing GET
+    try {
+      validateUsageResponseUrl(usageUrl, fetchState.authuser);
+    } catch (_) {
+      fetchState.settled = true;
+      activeUsageFetch = null;
+      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+      reportErrorToBackground("invalid_usage_url", fetchState.sentAt, fetchState.authuser, {
+        reqId: fetchState.id,
+        leaseToken: fetchState.leaseToken
+      });
+      return;
+    }
+
+    fetchState.timer = setTimeout(() => {
+      if (fetchState.settled || activeUsageFetch !== fetchState) return;
+      fetchState.settled = true;
+      fetchState.abortedReason = "timeout";
+      activeUsageFetch = null;
+      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+      if (fetchState.controller && typeof fetchState.controller.abort === "function") {
+        try {
+          fetchState.controller.abort();
+        } catch (_) {}
+      }
+      if (fetchState.authuser === getAuthIndex()) {
+        reportErrorToBackground("timeout", fetchState.sentAt, fetchState.authuser, {
+          reqId: fetchState.id,
+          leaseToken: fetchState.leaseToken
+        });
+      } else {
+        safeSendMessage({
+          type: "release_usage_fetch",
+          authuser: fetchState.authuser,
+          reqId: fetchState.id,
+          leaseToken: fetchState.leaseToken
+        });
+        renderUI();
+      }
+    }, FETCH_TIMEOUT_MS);
+
+    lastUsageFetchStartedAt = Date.now();
+
+    const fetchInit = {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "follow",
+      headers: {
+        accept: "text/html,application/xhtml+xml"
+      }
+    };
+    if (fetchState.controller && fetchState.controller.signal) {
+      fetchInit.signal = fetchState.controller.signal;
+    }
+
+    const fetchFn =
+      typeof window !== "undefined" && typeof window.fetch === "function"
+        ? window.fetch.bind(window)
+        : typeof fetch === "function"
+          ? fetch
+          : null;
+
+    if (!fetchFn) {
+      if (fetchState.timer) clearTimeout(fetchState.timer);
+      fetchState.settled = true;
+      activeUsageFetch = null;
+      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+      reportErrorToBackground("fetch_unavailable", fetchState.sentAt, fetchState.authuser, {
+        reqId: fetchState.id,
+        leaseToken: fetchState.leaseToken
+      });
+      return;
+    }
+
+    fetchFn(usageUrl, fetchInit)
+      .then((res) => {
+        if (fetchState.settled || activeUsageFetch !== fetchState) return null;
+        if (fetchState.authuser !== getAuthIndex()) {
+          abortActiveUsageFetch("account_changed");
+          renderUI();
+          return null;
+        }
+
+        if (res.url && /accounts\.google\.com/i.test(res.url)) {
+          throw makeFetchError("signed_out");
+        }
+        if (res.status === 401 || res.status === 403) {
+          throw makeFetchError("signed_out");
+        }
+        if (res.status === 429) {
+          throw makeFetchError("rate_limited", parseRetryAfterMs(res.headers));
+        }
+        if (!res.ok) {
+          throw makeFetchError("http_" + res.status);
+        }
+
+        // Verify final URL origin, exact /usage or /u/<N>/usage path, account index,
+        // and absence of conflicting authuser parameters BEFORE parsing response body.
+        validateUsageResponseUrl(res.url, fetchState.authuser);
+
+        const contentType =
+          res.headers && typeof res.headers.get === "function"
+            ? res.headers.get("content-type") || ""
+            : "";
+        if (contentType && !/text\/html|application\/xhtml/i.test(contentType)) {
+          throw makeFetchError("invalid_document_type");
+        }
+
+        return res.text();
+      })
+      .then((htmlText) => {
+        if (htmlText === null || htmlText === undefined) return;
+        if (fetchState.timer) {
+          clearTimeout(fetchState.timer);
+          fetchState.timer = null;
+        }
+        if (fetchState.settled || activeUsageFetch !== fetchState) return;
+        if (fetchState.authuser !== getAuthIndex()) {
+          abortActiveUsageFetch("account_changed");
+          renderUI();
+          return;
+        }
+
+        const parsed = extractUsageFromPreloadHtml(htmlText, Date.now());
+        if (!parsed.short && !parsed.weekly) {
+          throw makeFetchError(
+            parsed.conflict ? "conflicting_usage_preload" : "no_usage_preload"
+          );
+        }
+
+        fetchState.settled = true;
+        activeUsageFetch = null;
+        isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+        localBackoffUntil = 0;
+
+        forwardUsageCalibration({
+          source: "usage_api",
+          fetchVerified: true,
+          authuser: fetchState.authuser,
+          authPrefix: fetchState.authPrefix,
+          sentAt: fetchState.sentAt,
+          reqId: fetchState.id,
+          leaseToken: fetchState.leaseToken,
+          postReplyCycleId: fetchState.postReplyCycleId,
+          observedAt: parsed.observedAt,
+          serverDataUpdatedAt: parsed.serverDataUpdatedAt,
+          short: parsed.short,
+          weekly: parsed.weekly
+        });
+        renderUI();
+      })
+      .catch((err) => {
+        if (fetchState.timer) {
+          clearTimeout(fetchState.timer);
+          fetchState.timer = null;
+        }
+        if (fetchState.settled || activeUsageFetch !== fetchState) return;
+        fetchState.settled = true;
+        activeUsageFetch = null;
+        isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+
+        if (fetchState.authuser !== getAuthIndex()) {
+          safeSendMessage({
+            type: "release_usage_fetch",
+            authuser: fetchState.authuser,
+            reqId: fetchState.id,
+            leaseToken: fetchState.leaseToken
+          });
+          renderUI();
+          return;
+        }
+
+        const errCode =
+          err && err.code
+            ? err.code
+            : err && err.name === "AbortError"
+              ? "timeout"
+              : "network_error";
+        const retryAfterMs =
+          err && typeof err.retryAfterMs === "number" ? err.retryAfterMs : null;
+
+        reportErrorToBackground(errCode, fetchState.sentAt, fetchState.authuser, {
+          reqId: fetchState.id,
+          leaseToken: fetchState.leaseToken,
+          retryAfterMs
+        });
+      });
+  }
+
+  function requestQuotaFromBridge(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const reason = String(opts.reason || "poll");
+    const force = Boolean(opts.force);
+    const postReplyCycleId =
+      opts.postReplyCycleId !== undefined ? opts.postReplyCycleId : null;
+    const nowMs = Date.now();
     const authuser = getAuthIndex();
-    const id = "req_" + ++reqCounter + "_" + sentAt;
+    const authPrefix = getAuthPrefix();
+    const usageUrl = getUsagePageUrl();
+
+    if (activeUsageFetch) {
+      if (!force) return;
+      abortActiveUsageFetch("superseded");
+    }
+
+    if (!force) {
+      if (localBackoffUntil > nowMs) return;
+      if (
+        reason === "post_reply" &&
+        lastUsageFetchStartedAt > 0 &&
+        nowMs - lastUsageFetchStartedAt < POST_REPLY_LOCAL_DEDUP_MS
+      ) {
+        return;
+      }
+    } else {
+      localBackoffUntil = 0;
+    }
+
+    const reqId = "usage_" + INSTANCE_ID + "_" + ++reqCounter + "_" + nowMs;
+    const sentAt = nowMs;
     isFetching = true;
     renderUI();
 
-    const timer = setTimeout(() => {
-      const pending = pendingRequests.get(id);
-      if (pending) {
-        pendingRequests.delete(id);
-        isFetching = pendingRequests.size > 0;
-        if (pending.authuser === getAuthIndex()) {
-          reportErrorToBackground("timeout", pending.sentAt, pending.authuser);
-        } else {
-          renderUI();
-        }
-      }
-    }, 10000);
+    const fetchState = {
+      id: reqId,
+      leaseToken: null,
+      sentAt,
+      authuser,
+      authPrefix,
+      postReplyCycleId,
+      controller: typeof AbortController === "function" ? new AbortController() : null,
+      timer: null,
+      abortedReason: null,
+      settled: false
+    };
+    activeUsageFetch = fetchState;
 
-    pendingRequests.set(id, { timer, sentAt, authuser });
-    postToBridge("fetch_quota", { id, sentAt });
+    safeSendMessage(
+      {
+        type: "claim_usage_fetch",
+        authuser,
+        reqId,
+        reason,
+        force
+      },
+      (claimRes, claimErr) => {
+        if (claimRes && claimRes.allow && claimRes.leaseToken) {
+          fetchState.leaseToken = claimRes.leaseToken;
+        }
+        if (fetchState.settled || activeUsageFetch !== fetchState) {
+          if (claimRes && claimRes.allow) {
+            safeSendMessage({
+              type: "release_usage_fetch",
+              authuser,
+              reqId: fetchState.id,
+              leaseToken: fetchState.leaseToken || null
+            });
+          }
+          return;
+        }
+        if (authuser !== getAuthIndex()) {
+          abortActiveUsageFetch("account_changed");
+          renderUI();
+          return;
+        }
+        if (claimErr) {
+          fetchState.settled = true;
+          activeUsageFetch = null;
+          isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+          renderUI();
+          return;
+        }
+        if (claimRes && claimRes.allow === false) {
+          fetchState.settled = true;
+          activeUsageFetch = null;
+          isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+          if (claimRes.quota && isQuotaNotOlderThanCurrent(claimRes.quota)) {
+            currentQuota = claimRes.quota;
+            if (!claimRes.quota.error) {
+              lastError = null;
+            }
+          }
+          if (claimRes.reason === "backoff" && claimRes.retryAfterMs > 0) {
+            localBackoffUntil = Math.max(
+              localBackoffUntil,
+              Date.now() + claimRes.retryAfterMs
+            );
+          }
+          renderUI();
+          return;
+        }
+        executeUsagePageFetch(fetchState, usageUrl);
+      }
+    );
   }
 
   function forwardRowsToBackground(rows, complete, source, authuser, authPrefix, sentAt) {
@@ -1297,7 +2505,7 @@
         const dropped = pendingRequests.get(msg.id);
         clearTimeout(dropped.timer);
         pendingRequests.delete(msg.id);
-        isFetching = pendingRequests.size > 0;
+        isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
         renderUI();
       }
       return;
@@ -1360,12 +2568,43 @@
         wrapperEl.classList.toggle("is-streaming", isStreaming);
       }
       if (msg.justFinished) {
-        for (let i = 0; i < postReplyTimers.length; i++) {
-          clearTimeout(postReplyTimers[i]);
-        }
+        clearPostReplyTimers();
+        const cycleNow = Date.now();
+        const cycleId = ++postReplyCycleSeq;
+        activePostReplyCycle = {
+          id: cycleId,
+          authuser: getAuthIndex(),
+          startedAt: cycleNow,
+          baseline: captureQuotaSnapshot(currentQuota, cycleNow),
+          satisfied: false
+        };
         postReplyTimers = [
-          setTimeout(() => requestQuotaFromBridge(), 2000),
-          setTimeout(() => requestQuotaFromBridge(), 6500)
+          setTimeout(() => {
+            if (
+              activePostReplyCycle &&
+              activePostReplyCycle.id === cycleId &&
+              activePostReplyCycle.satisfied
+            ) {
+              return;
+            }
+            requestQuotaFromBridge({
+              reason: "post_reply",
+              postReplyCycleId: cycleId
+            });
+          }, 2000),
+          setTimeout(() => {
+            if (
+              activePostReplyCycle &&
+              activePostReplyCycle.id === cycleId &&
+              activePostReplyCycle.satisfied
+            ) {
+              return;
+            }
+            requestQuotaFromBridge({
+              reason: "post_reply",
+              postReplyCycleId: cycleId
+            });
+          }, 6500)
         ];
       }
       return;
@@ -1379,7 +2618,7 @@
       }
       clearTimeout(pending.timer);
       pendingRequests.delete(msg.id);
-      isFetching = pendingRequests.size > 0;
+      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
 
       if (pending.authuser !== getAuthIndex()) {
         renderUI();
@@ -1407,7 +2646,7 @@
     if (chrome.runtime && chrome.runtime.onMessage) {
       chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (msg && msg.type === "trigger_quota_fetch") {
-          requestQuotaFromBridge();
+          requestQuotaFromBridge({ reason: msg.reason || "alarm" });
           sendResponse({ ok: true });
           return true;
         }
@@ -1428,6 +2667,19 @@
             currentQuota = mine;
             if (!mine.error) {
               lastError = null;
+              if (
+                activePostReplyCycle &&
+                !activePostReplyCycle.satisfied &&
+                mine.lastSyncScope === "both" &&
+                Number(mine.observedAt || 0) >= activePostReplyCycle.startedAt
+              ) {
+                maybeSatisfyPostReplyCycle(
+                  mine,
+                  true,
+                  Date.now(),
+                  activePostReplyCycle.id
+                );
+              }
             } else if (!isFetching) {
               lastError = mine.error;
             }
@@ -1994,7 +3246,7 @@
         lastUsageFingerprint = null;
         scheduleUsageDomScan(50);
       }
-      requestQuotaFromBridge();
+      requestQuotaFromBridge({ reason: "manual", force: true });
     });
 
     actionsEl.appendChild(syncStatusEl);
@@ -2335,9 +3587,9 @@
     const bothActive =
       shortInfo.status === "active" && weeklyInfo.status === "active";
     const weeklyOlderThanShort =
-      bothActive && shortInfo.dataTs - weeklyInfo.dataTs > PARTIAL_DIVERGENCE_MS;
+      bothActive && shortInfo.obsTs - weeklyInfo.obsTs > PARTIAL_DIVERGENCE_MS;
     const shortOlderThanWeekly =
-      bothActive && weeklyInfo.dataTs - shortInfo.dataTs > PARTIAL_DIVERGENCE_MS;
+      bothActive && weeklyInfo.obsTs - shortInfo.obsTs > PARTIAL_DIVERGENCE_MS;
 
     if (syncStatusEl) {
       const status = formatSyncStatus(nowMs, shortInfo, weeklyInfo);
@@ -2410,7 +3662,7 @@
     loadInitialState();
     postToBridge("bridge_ping");
     syncUsagePageObserver();
-    requestQuotaFromBridge();
+    requestQuotaFromBridge({ reason: "boot" });
 
     if (document.readyState !== "complete") {
       window.addEventListener(
@@ -2444,7 +3696,7 @@
     setInterval(() => {
       checkRouteChange();
       if (document.visibilityState === "visible") {
-        requestQuotaFromBridge();
+        requestQuotaFromBridge({ reason: "poll" });
       }
     }, POLL_ACTIVE_MS);
 
@@ -2456,9 +3708,10 @@
         if (isUsagePagePath(location.pathname)) {
           scheduleUsageDomScan(200);
         }
-        const age = currentQuota ? nowMs - (currentQuota.fetchedAt || 0) : Infinity;
+        const lastObs = getQuotaObservedAt(currentQuota);
+        const age = lastObs > 0 ? nowMs - lastObs : Infinity;
         if (age > 30 * 1000) {
-          requestQuotaFromBridge();
+          requestQuotaFromBridge({ reason: "visibility" });
         } else {
           renderUI();
           maybeTriggerExpiryRefetch(nowMs);

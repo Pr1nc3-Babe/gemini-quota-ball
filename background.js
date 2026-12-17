@@ -14,6 +14,14 @@ const WEEKLY_CERTAIN_MIN_MS = 6 * 60 * 60 * 1000; // > 6h reset is physically gu
 const SHORT_PHYSICAL_MAX_MS = 5.5 * 60 * 60 * 1000; // <= 5.5h reset fits 5-hour rolling window
 const DEDUPE_RESET_TOLERANCE_MS = 120 * 1000; // <= 120s tolerance for parallel RPC duplicates
 const STALE_TIME_TOLERANCE_MS = 5 * 1000;
+const USAGE_FETCH_LEASE_MS = 12 * 1000;
+const AUTO_FETCH_DEDUP_MS = 25 * 1000;
+const POST_REPLY_DEDUP_MS = 4 * 1000;
+const EXPIRY_FETCH_DEDUP_MS = 15 * 1000;
+const BASE_BACKOFF_MS = 15 * 1000;
+const RATE_LIMIT_BASE_BACKOFF_MS = 60 * 1000;
+const MAX_BACKOFF_MS = 5 * 60 * 1000;
+const MAX_RETRY_AFTER_MS = 10 * 60 * 1000;
 
 const TRUSTED_SOURCES = {
   usage_api: 3,
@@ -375,8 +383,17 @@ function buildTrustedWindow(rawWin, source, nowMs, timing) {
     timing && toFiniteNumber(timing.declaredAgeMs) !== null
       ? Math.max(0, toFiniteNumber(timing.declaredAgeMs))
       : null;
-  const dataUpdatedAt =
-    declaredAgeMs !== null
+  const rawServerTs =
+    toFiniteNumber(rawWin.serverDataUpdatedAt) !== null
+      ? toFiniteNumber(rawWin.serverDataUpdatedAt)
+      : timing && toFiniteNumber(timing.serverDataUpdatedAt) !== null
+        ? toFiniteNumber(timing.serverDataUpdatedAt)
+        : null;
+  const hasServerTimestamp =
+    rawServerTs !== null && rawServerTs > 0 && rawServerTs <= observedAt + 60 * 1000;
+  const dataUpdatedAt = hasServerTimestamp
+    ? Math.round(rawServerTs)
+    : declaredAgeMs !== null
       ? Math.max(1, observedAt - declaredAgeMs)
       : observedAt;
 
@@ -396,6 +413,9 @@ function buildTrustedWindow(rawWin, source, nowMs, timing) {
     typeKey: typeof rawWin.typeKey === "string" ? rawWin.typeKey : null,
     source,
     trusted: true,
+    fetchVerified: Boolean(timing && timing.fetchVerified),
+    hasServerTimestamp,
+    serverDataUpdatedAt: hasServerTimestamp ? Math.round(rawServerTs) : null,
     updatedAt: dataUpdatedAt,
     observedAt,
     dataUpdatedAt,
@@ -452,12 +472,14 @@ function isOfficialWindowProtected(win, nowMs) {
   const firstObservedAt = getWindowFirstObservedAt(win);
   const dataTs = getWindowDataTimestamp(win);
   if (firstObservedAt <= 0 || dataTs <= 0) return false;
-  const obsAgeMs = Math.max(0, nowMs - firstObservedAt);
   const dataAgeMs = Math.max(0, nowMs - dataTs);
-  return (
-    obsAgeMs <= OFFICIAL_PRIORITY_WINDOW_MS &&
-    dataAgeMs <= MAX_OFFICIAL_DATA_AGE_MS
-  );
+  if (dataAgeMs > MAX_OFFICIAL_DATA_AGE_MS) return false;
+  const obsAnchor =
+    win.source === "usage_api" && win.fetchVerified
+      ? getWindowObservedAt(win)
+      : firstObservedAt;
+  const obsAgeMs = Math.max(0, nowMs - obsAnchor);
+  return obsAgeMs <= OFFICIAL_PRIORITY_WINDOW_MS;
 }
 
 function hasProtectedOfficialQuota(quota, nowMs) {
@@ -516,8 +538,8 @@ function mergeSingleWindow(existing, incoming, nowMs, meta) {
   const incomingObservedAt =
     toFiniteNumber(incoming.observedAt) || incomingDataTs || nowMs;
 
-  // Guard same-source usage_api against older replays and no-reset duplicates
-  // erasing a recently complemented unexpired reset time within the same cycle.
+  // Guard same-source usage_api against older replays, no-reset duplicates erasing
+  // a complemented unexpired reset time, and identical re-fetches faking data freshness.
   if (existing.source === "usage_api" && incoming.source === "usage_api") {
     if (incomingObservedAt < existingObservedAt) {
       return { win: Object.assign({}, existing), updated: false, reobserved: false };
@@ -551,14 +573,32 @@ function mergeSingleWindow(existing, incoming, nowMs, meta) {
           };
         }
       } else if (
-        incomingObservedAt === existingObservedAt &&
-        (!incomingHasReset || (existingHasReset && areResetsSameWindow(existing, incoming)))
+        (!existingHasReset && !incomingHasReset) ||
+        (existingHasReset && incomingHasReset && areResetsSameWindow(existing, incoming))
       ) {
-        return {
-          win: Object.assign({}, existing),
-          updated: false,
-          reobserved: false
-        };
+        if (incomingObservedAt === existingObservedAt && !incoming.fetchVerified) {
+          return {
+            win: Object.assign({}, existing),
+            updated: false,
+            reobserved: false
+          };
+        }
+        const incomingHasNewerServerTs =
+          Boolean(incoming.hasServerTimestamp) &&
+          incomingDataTs > existingDataTs + STALE_TIME_TOLERANCE_MS;
+        if (!incomingHasNewerServerTs) {
+          const preservedFirstObs = getWindowFirstObservedAt(existing);
+          const nextObservedAt = Math.max(existingObservedAt, incomingObservedAt);
+          return {
+            win: Object.assign({}, existing, {
+              observedAt: nextObservedAt,
+              firstObservedAt: preservedFirstObs || nextObservedAt,
+              fetchVerified: Boolean(existing.fetchVerified || incoming.fetchVerified)
+            }),
+            updated: false,
+            reobserved: true
+          };
+        }
       }
     }
   }
@@ -842,11 +882,18 @@ function mergeUsageCalibration(prevQuota, payload, nowMs) {
     payload && typeof payload.declaredAgeText === "string"
       ? payload.declaredAgeText.trim()
       : null;
+  const serverDataUpdatedAt = toFiniteNumber(
+    payload && payload.serverDataUpdatedAt
+  );
+  const sentAt = toFiniteNumber(payload && payload.sentAt);
+  const fetchVerified = Boolean(payload && payload.fetchVerified);
 
   const timing = {
     observedAt,
     declaredAgeMs: declaredAgeMs !== null && declaredAgeMs >= 0 ? declaredAgeMs : null,
-    declaredAgeText
+    declaredAgeText,
+    serverDataUpdatedAt,
+    fetchVerified
   };
 
   const incomingShort = buildTrustedWindow(
@@ -869,17 +916,18 @@ function mergeUsageCalibration(prevQuota, payload, nowMs) {
     };
   }
 
+  const mergeMeta = sentAt !== null && sentAt > 0 ? { sentAt } : null;
   const shortMerge = mergeSingleWindow(
     prevQuota && prevQuota.short,
     incomingShort,
     nowMs,
-    null
+    mergeMeta
   );
   const weeklyMerge = mergeSingleWindow(
     prevQuota && prevQuota.weekly,
     incomingWeekly,
     nowMs,
-    null
+    mergeMeta
   );
 
   const anyUpdated = shortMerge.updated || weeklyMerge.updated;
@@ -922,6 +970,7 @@ function mergeUsageCalibration(prevQuota, payload, nowMs) {
     ? computeSyncScope(shortMerge.updated, weeklyMerge.updated)
     : (prevQuota && prevQuota.lastSyncScope) ||
       computeSyncScope(shortMerge.reobserved, weeklyMerge.reobserved);
+  const prevObservedAt = prevQuota ? toFiniteNumber(prevQuota.observedAt) || 0 : 0;
 
   return {
     ignored: false,
@@ -935,7 +984,7 @@ function mergeUsageCalibration(prevQuota, payload, nowMs) {
       source,
       lastSyncScope: nextScope,
       fetchedAt: nextFetchedAt,
-      observedAt,
+      observedAt: Math.max(prevObservedAt, observedAt),
       error: null
     }
   };
@@ -958,7 +1007,7 @@ async function requestTabsQuotaRefresh() {
       const tab = sorted[i];
       if (!tab.id) continue;
       try {
-        await chrome.tabs.sendMessage(tab.id, { type: "trigger_quota_fetch" });
+        await chrome.tabs.sendMessage(tab.id, { type: "trigger_quota_fetch", reason: "alarm" });
         return;
       } catch (_) {}
     }
@@ -978,6 +1027,165 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     requestTabsQuotaRefresh();
   }
 });
+
+// ---- Lightweight per-account fetch coordination & backoff -----------------
+let fetchLeaseSeq = 0;
+const fetchCoordByAccount = new Map();
+
+function getFetchCoord(authKey) {
+  let c = fetchCoordByAccount.get(authKey);
+  if (!c) {
+    c = {
+      inFlightId: null,
+      inFlightLeaseToken: null,
+      inFlightUntil: 0,
+      lastGrantedReqId: null,
+      lastGrantedLeaseToken: null,
+      lastGrantedAt: 0,
+      lastAttemptAt: 0,
+      consecutiveFailures: 0,
+      backoffUntil: 0,
+      lastError: null
+    };
+    fetchCoordByAccount.set(authKey, c);
+  }
+  return c;
+}
+
+function isLeaseOwner(coord, reqId, leaseToken) {
+  if (!coord || !coord.inFlightId) return false;
+  if (typeof leaseToken === "string" && leaseToken.length > 0) {
+    if (coord.inFlightLeaseToken !== leaseToken) return false;
+    if (typeof reqId === "string" && reqId.length > 0 && coord.inFlightId !== reqId) {
+      return false;
+    }
+    return true;
+  }
+  return (
+    typeof reqId === "string" &&
+    reqId.length > 0 &&
+    coord.inFlightId === reqId
+  );
+}
+
+function isLastGrantedOwner(coord, reqId, leaseToken) {
+  if (!coord || !coord.lastGrantedReqId) return false;
+  if (typeof leaseToken === "string" && leaseToken.length > 0) {
+    if (coord.lastGrantedLeaseToken !== leaseToken) return false;
+    if (typeof reqId === "string" && reqId.length > 0 && coord.lastGrantedReqId !== reqId) {
+      return false;
+    }
+    return true;
+  }
+  return (
+    typeof reqId === "string" &&
+    reqId.length > 0 &&
+    coord.lastGrantedReqId === reqId
+  );
+}
+
+function clearFetchCoordSuccess(authKey, reqId, leaseToken, nowMs) {
+  const c = getFetchCoord(authKey);
+  const hasActiveLease = c.inFlightUntil > nowMs && c.inFlightId !== null;
+  const ownsActive = isLeaseOwner(c, reqId, leaseToken);
+  if (ownsActive) {
+    c.inFlightId = null;
+    c.inFlightLeaseToken = null;
+    c.inFlightUntil = 0;
+    c.lastGrantedReqId = null;
+    c.lastGrantedLeaseToken = null;
+    c.consecutiveFailures = 0;
+    c.backoffUntil = 0;
+    c.lastError = null;
+    return true;
+  }
+  // Only the most recently granted non-terminated fetch owner (e.g. a fetch
+  // finishing right after its 12s lease elapsed) may reset backoff when no
+  // newer lease is active. Unrelated DOM calibrations or other tabs cannot.
+  if (!hasActiveLease && isLastGrantedOwner(c, reqId, leaseToken)) {
+    c.inFlightId = null;
+    c.inFlightLeaseToken = null;
+    c.inFlightUntil = 0;
+    c.lastGrantedReqId = null;
+    c.lastGrantedLeaseToken = null;
+    c.consecutiveFailures = 0;
+    c.backoffUntil = 0;
+    c.lastError = null;
+    return true;
+  }
+  return false;
+}
+
+function releaseFetchCoordLease(authKey, reqId, leaseToken) {
+  const c = getFetchCoord(authKey);
+  if (!isLeaseOwner(c, reqId, leaseToken)) {
+    return false;
+  }
+  c.inFlightId = null;
+  c.inFlightLeaseToken = null;
+  c.inFlightUntil = 0;
+  if (isLastGrantedOwner(c, reqId, leaseToken)) {
+    c.lastGrantedReqId = null;
+    c.lastGrantedLeaseToken = null;
+  }
+  return true;
+}
+
+function recordFetchCoordError(authKey, errorCode, nowMs, reqId, retryAfterMs, leaseToken) {
+  const c = getFetchCoord(authKey);
+  const hasActiveLease = c.inFlightUntil > nowMs && c.inFlightId !== null;
+  const ownsActive = isLeaseOwner(c, reqId, leaseToken);
+  const hasOwnershipClaim =
+    (typeof reqId === "string" && reqId.length > 0) ||
+    (typeof leaseToken === "string" && leaseToken.length > 0);
+
+  if (hasActiveLease && !ownsActive) {
+    return { recorded: false, backoffMs: 0 };
+  }
+  if (hasOwnershipClaim && !ownsActive && !isLastGrantedOwner(c, reqId, leaseToken)) {
+    return { recorded: false, backoffMs: 0 };
+  }
+
+  if (ownsActive || isLastGrantedOwner(c, reqId, leaseToken)) {
+    c.inFlightId = null;
+    c.inFlightLeaseToken = null;
+    c.inFlightUntil = 0;
+    c.lastGrantedReqId = null;
+    c.lastGrantedLeaseToken = null;
+  }
+
+  const code = String(errorCode || "fetch_failed");
+  if (code === "aborted" || code === "superseded" || code === "account_changed") {
+    return { recorded: false, backoffMs: 0 };
+  }
+  c.consecutiveFailures = Math.min(10, c.consecutiveFailures + 1);
+  c.lastError = code;
+
+  let backoffMs;
+  if (code === "rate_limited") {
+    const explicitRetry = toFiniteNumber(retryAfterMs);
+    if (explicitRetry !== null && explicitRetry > 0) {
+      backoffMs = Math.min(MAX_RETRY_AFTER_MS, Math.max(30 * 1000, explicitRetry));
+    } else {
+      backoffMs = Math.min(
+        MAX_BACKOFF_MS,
+        RATE_LIMIT_BASE_BACKOFF_MS * Math.pow(2, Math.min(3, c.consecutiveFailures - 1))
+      );
+    }
+  } else if (code === "signed_out") {
+    backoffMs = Math.min(
+      MAX_BACKOFF_MS,
+      RATE_LIMIT_BASE_BACKOFF_MS * Math.pow(2, Math.min(3, c.consecutiveFailures - 1))
+    );
+  } else {
+    backoffMs = Math.min(
+      MAX_BACKOFF_MS,
+      BASE_BACKOFF_MS * Math.pow(2, Math.min(4, c.consecutiveFailures - 1))
+    );
+  }
+  c.backoffUntil = Math.max(c.backoffUntil, nowMs + backoffMs);
+  return { recorded: true, backoffMs };
+}
 
 // ---- Runtime messaging ----------------------------------------------------
 let quotaMutationQueue = Promise.resolve();
@@ -1008,6 +1216,105 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "claim_usage_fetch") {
+    const nowMs = Date.now();
+    enqueueQuotaMutation(async () => {
+      const authKey = String(msg.authuser || 0);
+      const force = Boolean(msg.force);
+      const reason = String(msg.reason || "poll");
+      const reqId =
+        typeof msg.reqId === "string" && msg.reqId.trim()
+          ? msg.reqId.trim()
+          : "req_" + (++fetchLeaseSeq) + "_" + nowMs;
+      const allQuotas = await getStorage(STORAGE_KEYS.QUOTA_BY_ACCOUNT, {});
+      const prev = allQuotas[authKey] || null;
+      const coord = getFetchCoord(authKey);
+
+      if (!force) {
+        // Strictly reject duplicate automatic claims while a valid lease is active,
+        // even if the caller submitted an identical reqId.
+        if (coord.inFlightUntil > nowMs && coord.inFlightId !== null) {
+          return {
+            ok: true,
+            allow: false,
+            reason: "in_flight",
+            quota: prev
+          };
+        }
+
+        if (coord.backoffUntil > nowMs) {
+          return {
+            ok: true,
+            allow: false,
+            reason: "backoff",
+            retryAfterMs: coord.backoffUntil - nowMs,
+            quota: prev
+          };
+        }
+
+        const bothActiveUnexpired = Boolean(
+          prev &&
+            isTrustedWindow(prev.short) &&
+            !isWindowExpired(prev.short, nowMs) &&
+            isTrustedWindow(prev.weekly) &&
+            !isWindowExpired(prev.weekly, nowMs)
+        );
+        const lastObs = getQuotaLatestObservedAt(prev);
+
+        if (reason === "post_reply") {
+          if (coord.lastAttemptAt > 0 && nowMs - coord.lastAttemptAt < POST_REPLY_DEDUP_MS) {
+            return { ok: true, allow: false, reason: "recent", quota: prev };
+          }
+        } else if (reason === "expiry") {
+          if (coord.lastAttemptAt > 0 && nowMs - coord.lastAttemptAt < EXPIRY_FETCH_DEDUP_MS) {
+            return { ok: true, allow: false, reason: "recent", quota: prev };
+          }
+        } else if (bothActiveUnexpired && lastObs > 0 && nowMs - lastObs < AUTO_FETCH_DEDUP_MS) {
+          return { ok: true, allow: false, reason: "recent", quota: prev };
+        }
+      } else {
+        coord.backoffUntil = 0;
+      }
+
+      const leaseToken = "lease_" + (++fetchLeaseSeq) + "_" + nowMs;
+      coord.inFlightId = reqId;
+      coord.inFlightLeaseToken = leaseToken;
+      coord.inFlightUntil = nowMs + USAGE_FETCH_LEASE_MS;
+      coord.lastGrantedReqId = reqId;
+      coord.lastGrantedLeaseToken = leaseToken;
+      coord.lastGrantedAt = nowMs;
+      coord.lastAttemptAt = nowMs;
+      return { ok: true, allow: true, leaseToken, quota: prev };
+    }).then(
+      (res) => sendResponse(res),
+      (err) => {
+        sendResponse({
+          ok: false,
+          allow: false,
+          reason: "claim_error",
+          error: String((err && err.message) || err || "claim_error")
+        });
+      }
+    );
+    return true;
+  }
+
+  if (msg.type === "release_usage_fetch") {
+    enqueueQuotaMutation(async () => {
+      const authKey = String(msg.authuser || 0);
+      const released = releaseFetchCoordLease(
+        authKey,
+        msg.reqId || null,
+        msg.leaseToken || null
+      );
+      return { ok: true, released };
+    }).then(
+      (res) => sendResponse(res),
+      () => sendResponse({ ok: false, released: false })
+    );
+    return true;
+  }
+
   if (msg.type === "usage_calibration") {
     const nowMs = Date.now();
     enqueueQuotaMutation(async () => {
@@ -1017,9 +1324,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const result = mergeUsageCalibration(prev, msg, nowMs);
 
       if (result.ignored) {
+        releaseFetchCoordLease(authKey, msg.reqId || null, msg.leaseToken || null);
         return { ok: true, ignored: true, quota: result.quota };
       }
 
+      clearFetchCoordSuccess(authKey, msg.reqId || null, msg.leaseToken || null, nowMs);
       allQuotas[authKey] = result.quota;
       await chrome.storage.local.set({
         [STORAGE_KEYS.QUOTA_BY_ACCOUNT]: allQuotas
@@ -1031,11 +1340,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       };
     }).then(
       (res) => sendResponse(res),
-      (err) =>
+      (err) => {
+        releaseFetchCoordLease(
+          String(msg.authuser || 0),
+          msg.reqId || null,
+          msg.leaseToken || null
+        );
         sendResponse({
           ok: false,
           error: String((err && err.message) || err || "storage_error")
-        })
+        });
+      }
     );
     return true;
   }
@@ -1120,12 +1435,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const allQuotas = await getStorage(STORAGE_KEYS.QUOTA_BY_ACCOUNT, {});
       const prev = allQuotas[authKey] || null;
       const sentAt = toFiniteNumber(msg.sentAt);
+      const reqId = msg.reqId || null;
+      const leaseToken = msg.leaseToken || null;
+
       if (prev) {
         // Ignore stale error reports from requests initiated before newer successful data.
         const prevObserved = getQuotaLatestObservedAt(prev);
         if (sentAt !== null && sentAt > 0 && prevObserved > 0 && sentAt < prevObserved) {
+          releaseFetchCoordLease(authKey, reqId, leaseToken);
           return { ok: true, ignored: true, quota: prev };
         }
+      }
+
+      const errRes = recordFetchCoordError(
+        authKey,
+        msg.error || "fetch_failed",
+        nowMs,
+        reqId,
+        msg.retryAfterMs,
+        leaseToken
+      );
+
+      if (!errRes.recorded) {
+        return { ok: true, ignored: true, backoffMs: 0, quota: prev };
+      }
+
+      if (prev) {
         allQuotas[authKey] = Object.assign({}, prev, {
           error: String(msg.error || "fetch_failed"),
           lastErrorAt: nowMs
@@ -1134,14 +1469,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           [STORAGE_KEYS.QUOTA_BY_ACCOUNT]: allQuotas
         });
       }
-      return { ok: true, quota: allQuotas[authKey] || null };
+      return { ok: true, backoffMs: errRes.backoffMs, quota: allQuotas[authKey] || null };
     }).then(
       (res) => sendResponse(res),
-      (err) =>
+      (err) => {
+        releaseFetchCoordLease(
+          String(msg.authuser || 0),
+          msg.reqId || null,
+          msg.leaseToken || null
+        );
         sendResponse({
           ok: false,
           error: String((err && err.message) || err || "storage_error")
-        })
+        });
+      }
     );
     return true;
   }
