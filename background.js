@@ -886,6 +886,8 @@ function mergeAccountQuota(prevQuota, rawRows, meta, nowMs, verifiedTypeMap) {
       kind: "compute",
       source: windowSource,
       lastSyncScope: computeSyncScope(shortMerge.updated, weeklyMerge.updated),
+      lastConfirmedScope: null,
+      lastSyncedAt: null,
       fetchedAt: Math.max(prevFetchedAt, latestDataTs),
       observedAt: nowMs,
       error: null
@@ -992,6 +994,63 @@ function mergeUsageCalibration(prevQuota, payload, nowMs) {
       computeSyncScope(shortMerge.reobserved, weeklyMerge.reobserved);
   const prevObservedAt = prevQuota ? toFiniteNumber(prevQuota.observedAt) || 0 : 0;
 
+  const rawPrevSyncedAt = prevQuota ? toFiniteNumber(prevQuota.lastSyncedAt) : null;
+  const prevLastSyncedAt =
+    rawPrevSyncedAt !== null && rawPrevSyncedAt > 0
+      ? Math.round(rawPrevSyncedAt)
+      : null;
+  const prevLastConfirmedScope =
+    prevQuota && typeof prevQuota.lastConfirmedScope === "string"
+      ? prevQuota.lastConfirmedScope
+      : null;
+
+  const isActiveUsageApi = source === "usage_api" && fetchVerified;
+  const shortConfirmed = Boolean(
+    incomingShort &&
+      (shortMerge.updated || shortMerge.reobserved) &&
+      isTrustedWindow(shortMerge.win) &&
+      !isWindowExpired(shortMerge.win, nowMs)
+  );
+  const weeklyConfirmed = Boolean(
+    incomingWeekly &&
+      (weeklyMerge.updated || weeklyMerge.reobserved) &&
+      isTrustedWindow(weeklyMerge.win) &&
+      !isWindowExpired(weeklyMerge.win, nowMs)
+  );
+
+  let nextLastSyncedAt = prevLastSyncedAt;
+  let nextLastConfirmedScope = prevLastConfirmedScope;
+
+  if (isActiveUsageApi) {
+    if (shortConfirmed && weeklyConfirmed) {
+      nextLastSyncedAt = nowMs;
+      nextLastConfirmedScope = "both";
+    } else if (shortConfirmed !== weeklyConfirmed) {
+      nextLastSyncedAt = null;
+      nextLastConfirmedScope = shortConfirmed ? "short_only" : "weekly_only";
+    }
+  } else if (anyUpdated) {
+    const shortDataTs = getWindowDataTimestamp(shortMerge.win);
+    const weeklyDataTs = getWindowDataTimestamp(weeklyMerge.win);
+    if (
+      prevLastSyncedAt !== null &&
+      (shortDataTs > prevLastSyncedAt || weeklyDataTs > prevLastSyncedAt)
+    ) {
+      nextLastSyncedAt = null;
+    }
+    if (shortConfirmed && weeklyConfirmed) {
+      if (
+        nextLastConfirmedScope === "short_only" ||
+        nextLastConfirmedScope === "weekly_only"
+      ) {
+        nextLastConfirmedScope = null;
+      }
+    } else if (shortConfirmed !== weeklyConfirmed) {
+      nextLastSyncedAt = null;
+      nextLastConfirmedScope = shortConfirmed ? "short_only" : "weekly_only";
+    }
+  }
+
   return {
     ignored: false,
     reobservedOnly: !anyUpdated && anyReobserved,
@@ -1003,6 +1062,8 @@ function mergeUsageCalibration(prevQuota, payload, nowMs) {
       kind: "usage",
       source,
       lastSyncScope: nextScope,
+      lastConfirmedScope: nextLastConfirmedScope,
+      lastSyncedAt: nextLastSyncedAt,
       fetchedAt: nextFetchedAt,
       observedAt: Math.max(prevObservedAt, observedAt),
       error: null
@@ -1221,20 +1282,6 @@ function enqueueQuotaMutation(task) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== "string") return false;
-
-  if (msg.type === "open_usage_tab") {
-    (async () => {
-      const url = String(msg.url || "https://gemini.google.com/usage");
-      const createProps = { url, active: true };
-      if (sender && sender.tab && typeof sender.tab.index === "number") {
-        createProps.index = sender.tab.index + 1;
-        if (sender.tab.id) createProps.openerTabId = sender.tab.id;
-      }
-      await chrome.tabs.create(createProps);
-      sendResponse({ ok: true });
-    })();
-    return true;
-  }
 
   if (msg.type === "claim_usage_fetch") {
     const nowMs = Date.now();

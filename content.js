@@ -24,6 +24,7 @@
   const EXPIRY_REFETCH_COOLDOWN_MS = 15 * 1000;
   const PARTIAL_DIVERGENCE_MS = 60 * 1000;
   const FETCH_TIMEOUT_MS = 10 * 1000;
+  const RUNTIME_MESSAGE_TIMEOUT_MS = 4 * 1000;
   const POST_REPLY_LOCAL_DEDUP_MS = 4 * 1000;
   const USAGE_PATH_RE = /^(?:\/u\/\d+)?\/usage(?:\/|$)/i;
   const MIN_PLAUSIBLE_EPOCH_MS = Date.UTC(2020, 0, 1);
@@ -59,8 +60,6 @@
 
   // Usage-page preload fetch & DOM calibration state
   let activeUsageFetch = null;
-  let activeManualReqId = null;
-  let manualSyncDisplay = null;
   let lastUsageFetchStartedAt = 0;
   let localBackoffUntil = 0;
   let usageDomObserver = null;
@@ -138,20 +137,126 @@
   }
 
   // ---- Safe runtime messaging ---------------------------------------------
-  function safeSendMessage(message, callback) {
-    try {
-      if (!chrome.runtime || !chrome.runtime.id) return;
-      chrome.runtime.sendMessage(message, (res) => {
-        const err = chrome.runtime.lastError;
-        if (callback) {
-          callback(err ? null : res, err || null);
-        }
-      });
-    } catch (_) {
-      if (callback) {
-        callback(null, new Error("context_invalidated"));
+  function makeRuntimeError(code, permanent, detail) {
+    const err = new Error(detail ? code + ": " + detail : code);
+    err.code = code;
+    err.permanent = Boolean(permanent);
+    return err;
+  }
+
+  function isRuntimeAvailable() {
+    return Boolean(
+      typeof chrome !== "undefined" &&
+        chrome &&
+        chrome.runtime &&
+        chrome.runtime.id &&
+        typeof chrome.runtime.sendMessage === "function"
+    );
+  }
+
+  function classifyRuntimeError(rawErr) {
+    if (!isRuntimeAvailable()) {
+      return makeRuntimeError("context_invalidated", true);
+    }
+    const msg =
+      rawErr && typeof rawErr.message === "string"
+        ? rawErr.message
+        : typeof rawErr === "string"
+          ? rawErr
+          : "";
+    if (/extension context invalidated|context_invalidated/i.test(msg)) {
+      return makeRuntimeError("context_invalidated", true, msg);
+    }
+    return makeRuntimeError("runtime_error", false, msg);
+  }
+
+  function safeSendMessage(message, callback, options) {
+    const opts = options && typeof options === "object" ? options : null;
+    const hasCallback = typeof callback === "function";
+    const onLateResponse =
+      opts && typeof opts.onLateResponse === "function"
+        ? opts.onLateResponse
+        : null;
+    const timeoutMs =
+      opts && typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+        ? opts.timeoutMs
+        : hasCallback
+          ? RUNTIME_MESSAGE_TIMEOUT_MS
+          : 0;
+
+    let settled = false;
+    let timer = null;
+
+    function clearPendingTimer() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
       }
     }
+
+    function settle(res, err) {
+      if (settled) return;
+      settled = true;
+      clearPendingTimer();
+      if (hasCallback) {
+        callback(res, err);
+      }
+    }
+
+    function cancel() {
+      settled = true;
+      clearPendingTimer();
+    }
+
+    if (!isRuntimeAvailable()) {
+      if (hasCallback) {
+        settle(null, makeRuntimeError("context_invalidated", true));
+      }
+      return cancel;
+    }
+
+    if (hasCallback && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timer = null;
+        const timeoutErr = isRuntimeAvailable()
+          ? makeRuntimeError("runtime_timeout", false)
+          : makeRuntimeError("context_invalidated", true);
+        settle(null, timeoutErr);
+      }, timeoutMs);
+    }
+
+    try {
+      chrome.runtime.sendMessage(message, (res) => {
+        let lastErr = null;
+        try {
+          if (typeof chrome !== "undefined" && chrome && chrome.runtime) {
+            lastErr = chrome.runtime.lastError || null;
+          }
+        } catch (readErr) {
+          lastErr = readErr;
+        }
+
+        if (settled) {
+          if (!lastErr && onLateResponse) {
+            try {
+              onLateResponse(res);
+            } catch (_) {}
+          }
+          return;
+        }
+
+        if (lastErr) {
+          settle(null, classifyRuntimeError(lastErr));
+          return;
+        }
+
+        settle(res, null);
+      });
+    } catch (sendErr) {
+      settle(null, classifyRuntimeError(sendErr));
+    }
+
+    return cancel;
   }
 
   // ---- Window Trust, Expiry & Freshness Helpers ---------------------------
@@ -1416,80 +1521,28 @@
     }
   }
 
-  function clearManualSyncDisplay() {
-    manualSyncDisplay = null;
-  }
-
-  function isIncomingWindowValidUnexpired(rawWin, nowMs) {
-    if (!rawWin || typeof rawWin !== "object") return false;
-    const usedPct = parseStrictFiniteNumber(rawWin.usedPct);
-    if (usedPct === null || usedPct < 0 || usedPct > 100) return false;
-    if (rawWin.resetsAt !== null && rawWin.resetsAt !== undefined) {
-      const resetsAt = parseStrictFiniteNumber(rawWin.resetsAt);
-      if (resetsAt === null || resetsAt <= nowMs) return false;
-    }
-    return true;
-  }
-
-  function isWindowConfirmedByManualObservation(returnedWin, incomingWin, expectedObsAt, nowMs) {
-    const info = classifyWindowForDisplay(returnedWin, nowMs);
-    if (info.status !== "active") return false;
-    if (info.obsTs < expectedObsAt) return false;
-    const incomingUsedPct = parseStrictFiniteNumber(incomingWin.usedPct);
-    if (
-      incomingUsedPct === null ||
-      typeof info.win.usedPct !== "number" ||
-      Math.abs(info.win.usedPct - incomingUsedPct) >= 1e-6
-    ) {
-      return false;
-    }
-    if (incomingWin.resetsAt !== null && incomingWin.resetsAt !== undefined) {
-      const incomingReset = parseStrictFiniteNumber(incomingWin.resetsAt);
-      if (
-        incomingReset === null ||
-        typeof info.win.resetsAt !== "number" ||
-        !Number.isFinite(info.win.resetsAt) ||
-        Math.abs(info.win.resetsAt - incomingReset) > 120 * 1000
-      ) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  function isManualSyncFullyConfirmed(payload, resQuota, expectedObsAt, nowMs) {
-    if (!resQuota || typeof resQuota !== "object") return false;
-    if (resQuota.error) return false;
-    const expectedAuth =
-      payload.authuser !== undefined ? Number(payload.authuser) : getAuthIndex();
-    if (expectedAuth !== getAuthIndex()) return false;
-    if (Number(resQuota.authuser || 0) !== expectedAuth) return false;
-    if (
-      !isIncomingWindowValidUnexpired(payload.short, nowMs) ||
-      !isIncomingWindowValidUnexpired(payload.weekly, nowMs)
-    ) {
-      return false;
-    }
-    return (
-      isWindowConfirmedByManualObservation(
-        resQuota.short,
-        payload.short,
-        expectedObsAt,
-        nowMs
-      ) &&
-      isWindowConfirmedByManualObservation(
-        resQuota.weekly,
-        payload.weekly,
-        expectedObsAt,
-        nowMs
-      )
-    );
-  }
-
-  function forwardUsageCalibration(payload) {
+  function forwardUsageCalibration(payload, ownerFetchState) {
     const authuser =
       payload.authuser !== undefined ? Number(payload.authuser) : getAuthIndex();
-    if (authuser !== getAuthIndex()) return;
+
+    function finishOwnerFetch() {
+      if (!ownerFetchState) return false;
+      ownerFetchState.cancelMessage = null;
+      if (ownerFetchState.settled || activeUsageFetch !== ownerFetchState) {
+        return false;
+      }
+      ownerFetchState.settled = true;
+      ownerFetchState.fetching = false;
+      activeUsageFetch = null;
+      syncIsFetching();
+      return true;
+    }
+
+    if (authuser !== getAuthIndex()) {
+      finishOwnerFetch();
+      renderUI();
+      return;
+    }
 
     const validSentAt =
       typeof payload.sentAt === "number" &&
@@ -1499,11 +1552,10 @@
         : null;
     const payloadObservedAt = payload.observedAt || Date.now();
     const hasBothIncoming = Boolean(payload.short && payload.weekly);
-    const isManual = Boolean(payload.isManual);
     const cycleId =
       payload.postReplyCycleId !== undefined ? payload.postReplyCycleId : null;
 
-    safeSendMessage(
+    const cancelCal = safeSendMessage(
       {
         type: "usage_calibration",
         authuser,
@@ -1526,26 +1578,62 @@
         declaredAgeText:
           payload.declaredAgeText !== undefined ? payload.declaredAgeText : null
       },
-      (res) => {
-        if (authuser !== getAuthIndex()) return;
-        const isCurrentManualReq =
-          isManual &&
-          Boolean(payload.reqId) &&
-          payload.reqId === activeManualReqId;
+      (res, err) => {
+        if (ownerFetchState) {
+          ownerFetchState.cancelMessage = null;
+          if (ownerFetchState.settled || activeUsageFetch !== ownerFetchState) {
+            return;
+          }
+        }
+        if (authuser !== getAuthIndex()) {
+          finishOwnerFetch();
+          renderUI();
+          return;
+        }
 
-        if (!res) {
-          if (isCurrentManualReq) {
-            clearManualSyncDisplay();
+        finishOwnerFetch();
+
+        if (err) {
+          if (
+            err.code === "runtime_timeout" &&
+            (payload.reqId || payload.leaseToken)
+          ) {
+            safeSendMessage({
+              type: "release_usage_fetch",
+              authuser,
+              reqId: payload.reqId || null,
+              leaseToken: payload.leaseToken || null
+            });
+          }
+          if (err.code === "context_invalidated") {
+            lastError = "context_invalidated";
+          } else if (
+            payload.fetchVerified &&
+            !isFetching &&
+            (validSentAt === null || !isSentBeforeCurrentQuota(validSentAt))
+          ) {
+            lastError = err.code || "runtime_error";
           }
           renderUI();
           return;
         }
-        if (res.ignored) {
-          if (isCurrentManualReq) {
-            clearManualSyncDisplay();
+
+        if (!res) {
+          if (
+            payload.fetchVerified &&
+            !isFetching &&
+            (validSentAt === null || !isSentBeforeCurrentQuota(validSentAt))
+          ) {
+            lastError = "runtime_error";
           }
+          renderUI();
+          return;
+        }
+
+        if (res.ignored) {
           if (
             res.quota &&
+            Number(res.quota.authuser || 0) === authuser &&
             getQuotaObservedAt(res.quota) > getQuotaObservedAt(currentQuota)
           ) {
             currentQuota = res.quota;
@@ -1556,34 +1644,17 @@
           renderUI();
           return;
         }
-        if (res.ok && res.quota) {
+
+        if (res.ok === true && res.quota) {
           const confirmNowMs = Date.now();
-          const appliedCurrent = isQuotaNotOlderThanCurrent(res.quota);
+          const appliedCurrent =
+            Number(res.quota.authuser || 0) === authuser &&
+            isQuotaNotOlderThanCurrent(res.quota);
           if (appliedCurrent) {
             currentQuota = res.quota;
-            lastError = null;
-            if (payload.fetchVerified) {
+            lastError = res.quota.error || null;
+            if (payload.fetchVerified && !res.quota.error) {
               localBackoffUntil = 0;
-            }
-          }
-          if (isCurrentManualReq) {
-            if (
-              appliedCurrent &&
-              isManualSyncFullyConfirmed(
-                payload,
-                res.quota,
-                payloadObservedAt,
-                confirmNowMs
-              )
-            ) {
-              manualSyncDisplay = {
-                authuser,
-                syncedAt: confirmNowMs,
-                shortDataTs: getWindowDataTimestamp(res.quota.short),
-                weeklyDataTs: getWindowDataTimestamp(res.quota.weekly)
-              };
-            } else {
-              clearManualSyncDisplay();
             }
           }
           if (!res.reobservedOnly) {
@@ -1597,15 +1668,22 @@
           renderUI();
           return;
         }
-        if (isCurrentManualReq) {
-          clearManualSyncDisplay();
-          if (res.ok === false && !isFetching) {
-            lastError = res.error || "storage_error";
-          }
-          renderUI();
+
+        if (
+          payload.fetchVerified &&
+          !isFetching &&
+          (validSentAt === null || !isSentBeforeCurrentQuota(validSentAt))
+        ) {
+          lastError = (res && res.error) || "storage_error";
         }
-      }
+        renderUI();
+      },
+      { timeoutMs: RUNTIME_MESSAGE_TIMEOUT_MS }
     );
+
+    if (ownerFetchState && !ownerFetchState.settled && activeUsageFetch === ownerFetchState) {
+      ownerFetchState.cancelMessage = cancelCal;
+    }
   }
 
   function scanUsagePageAndCalibrate() {
@@ -1689,8 +1767,6 @@
       lastObservedPath = nextPath;
       clearPostReplyTimers();
       activePostReplyCycle = null;
-      activeManualReqId = null;
-      clearManualSyncDisplay();
       abortActiveUsageFetch("account_changed");
       currentQuota = null;
       lastError = null;
@@ -1893,6 +1969,21 @@
     return diffHour + " 小时前";
   }
 
+  function getQuotaLastSyncedAt(quota) {
+    if (!quota || typeof quota !== "object") return 0;
+    if (Number(quota.authuser || 0) !== getAuthIndex()) return 0;
+    const ts = parseStrictFiniteNumber(quota.lastSyncedAt);
+    return ts !== null && ts > 0 ? ts : 0;
+  }
+
+  function getQuotaConfirmedScope(quota) {
+    if (!quota || typeof quota !== "object") return null;
+    if (Number(quota.authuser || 0) !== getAuthIndex()) return null;
+    return typeof quota.lastConfirmedScope === "string"
+      ? quota.lastConfirmedScope
+      : null;
+  }
+
   function formatSyncStatus(nowMs, shortInfo, weeklyInfo) {
     const activeList = [];
     if (shortInfo.status === "active") activeList.push(shortInfo);
@@ -1903,15 +1994,23 @@
       return { text: "正在同步…", isWarn: false };
     }
 
+    if (lastError === "context_invalidated") {
+      return { text: "扩展已断开，请刷新本页", isWarn: true };
+    }
+
     if (lastError === "signed_out") {
-      clearManualSyncDisplay();
       return hasDisplayable
         ? { text: "请先登录 · 显示上次数据", isWarn: false }
         : { text: "请先登录 Gemini", isWarn: true };
     }
 
     if (lastError !== null) {
-      clearManualSyncDisplay();
+      if (lastError === "runtime_timeout") {
+        return { text: "后台超时 · 稍后重试", isWarn: !hasDisplayable };
+      }
+      if (lastError === "runtime_error") {
+        return { text: "后台异常 · 稍后重试", isWarn: !hasDisplayable };
+      }
       if (lastError === "rate_limited") {
         return hasDisplayable
           ? { text: "请求受限 · 显示上次数据", isWarn: false }
@@ -1928,7 +2027,6 @@
     }
 
     if (activeList.length === 0) {
-      clearManualSyncDisplay();
       if (shortInfo.status === "expired" || weeklyInfo.status === "expired") {
         return { text: "额度已到期 · 待同步", isWarn: false };
       }
@@ -1939,7 +2037,6 @@
     }
 
     if (activeList.length === 1) {
-      clearManualSyncDisplay();
       return {
         text: "部分更新 · " + formatCompactAge(activeList[0].dataTs, nowMs),
         isWarn: false
@@ -1947,27 +2044,24 @@
     }
 
     const obsDiff = Math.abs(shortInfo.obsTs - weeklyInfo.obsTs);
-    if (obsDiff > PARTIAL_DIVERGENCE_MS) {
-      clearManualSyncDisplay();
+    const confirmedScope = getQuotaConfirmedScope(currentQuota);
+    if (
+      obsDiff > PARTIAL_DIVERGENCE_MS ||
+      confirmedScope === "short_only" ||
+      confirmedScope === "weekly_only"
+    ) {
       return {
         text: "部分更新 · 含上次数据",
         isWarn: false
       };
     }
 
-    if (manualSyncDisplay) {
-      const authMatches = manualSyncDisplay.authuser === getAuthIndex();
-      const hasNewerRealData =
-        shortInfo.dataTs > manualSyncDisplay.shortDataTs ||
-        weeklyInfo.dataTs > manualSyncDisplay.weeklyDataTs;
-      if (!authMatches || hasNewerRealData) {
-        clearManualSyncDisplay();
-      } else {
-        return {
-          text: formatRelativeSynced(manualSyncDisplay.syncedAt, nowMs),
-          isWarn: false
-        };
-      }
+    const lastSyncedAt = getQuotaLastSyncedAt(currentQuota);
+    if (lastSyncedAt > 0) {
+      return {
+        text: formatRelativeSynced(lastSyncedAt, nowMs),
+        isWarn: false
+      };
     }
 
     const dataDiff = Math.abs(shortInfo.dataTs - weeklyInfo.dataTs);
@@ -1980,6 +2074,7 @@
 
   function formatResetCountdown(info, nowMs, kind, hasAnyDisplayable, isOlderThanSibling) {
     if (info.status === "missing") {
+      if (lastError === "context_invalidated") return "扩展已断开，请刷新本页";
       if (lastError === "signed_out") return "请先登录 Gemini";
       if (isFetching) return "正在同步实时额度…";
       if (lastError !== null && !hasAnyDisplayable) {
@@ -1998,6 +2093,7 @@
     }
 
     if (info.status === "legacy") {
+      if (lastError === "context_invalidated") return "扩展已断开，请刷新本页";
       if (lastError === "signed_out") return "请先登录 Gemini";
       if (isFetching) return "正在同步实时额度…";
       if (lastError !== null) return "旧缓存待确认 · 请打开用量页";
@@ -2143,6 +2239,19 @@
       (res, err) => {
         if (targetAuth !== getAuthIndex()) return;
 
+        if (err) {
+          if (err.code === "context_invalidated") {
+            lastError = "context_invalidated";
+          } else if (
+            !isFetching &&
+            (validSentAt === null || !isSentBeforeCurrentQuota(validSentAt))
+          ) {
+            lastError = errorCode;
+          }
+          renderUI();
+          return;
+        }
+
         if (res && res.backoffMs > 0) {
           localBackoffUntil = Math.max(localBackoffUntil, Date.now() + res.backoffMs);
         }
@@ -2169,9 +2278,8 @@
         if (res && res.quota && isQuotaNotOlderThanCurrent(res.quota)) {
           currentQuota = res.quota;
         }
-        if (!isFetching || err) {
+        if (!isFetching) {
           lastError = errorCode;
-          clearManualSyncDisplay();
         }
         renderUI();
       }
@@ -2266,6 +2374,13 @@
     state.settled = true;
     state.fetching = false;
     state.abortedReason = reason || "aborted";
+    if (typeof state.cancelMessage === "function") {
+      const cancelMsg = state.cancelMessage;
+      state.cancelMessage = null;
+      try {
+        cancelMsg();
+      } catch (_) {}
+    }
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = null;
@@ -2299,6 +2414,7 @@
       validateUsageResponseUrl(usageUrl, fetchState.authuser);
     } catch (_) {
       fetchState.settled = true;
+      fetchState.fetching = false;
       activeUsageFetch = null;
       syncIsFetching();
       reportErrorToBackground("invalid_usage_url", fetchState.sentAt, fetchState.authuser, {
@@ -2310,7 +2426,9 @@
 
     fetchState.timer = setTimeout(() => {
       if (fetchState.settled || activeUsageFetch !== fetchState) return;
+      fetchState.timer = null;
       fetchState.settled = true;
+      fetchState.fetching = false;
       fetchState.abortedReason = "timeout";
       activeUsageFetch = null;
       syncIsFetching();
@@ -2358,8 +2476,12 @@
           : null;
 
     if (!fetchFn) {
-      if (fetchState.timer) clearTimeout(fetchState.timer);
+      if (fetchState.timer) {
+        clearTimeout(fetchState.timer);
+        fetchState.timer = null;
+      }
       fetchState.settled = true;
+      fetchState.fetching = false;
       activeUsageFetch = null;
       syncIsFetching();
       reportErrorToBackground("fetch_unavailable", fetchState.sentAt, fetchState.authuser, {
@@ -2425,27 +2547,23 @@
           );
         }
 
-        fetchState.settled = true;
-        activeUsageFetch = null;
-        syncIsFetching();
-        localBackoffUntil = 0;
-
-        forwardUsageCalibration({
-          source: "usage_api",
-          fetchVerified: true,
-          isManual: Boolean(fetchState.isManual),
-          authuser: fetchState.authuser,
-          authPrefix: fetchState.authPrefix,
-          sentAt: fetchState.sentAt,
-          reqId: fetchState.id,
-          leaseToken: fetchState.leaseToken,
-          postReplyCycleId: fetchState.postReplyCycleId,
-          observedAt: parsed.observedAt,
-          serverDataUpdatedAt: parsed.serverDataUpdatedAt,
-          short: parsed.short,
-          weekly: parsed.weekly
-        });
-        renderUI();
+        forwardUsageCalibration(
+          {
+            source: "usage_api",
+            fetchVerified: true,
+            authuser: fetchState.authuser,
+            authPrefix: fetchState.authPrefix,
+            sentAt: fetchState.sentAt,
+            reqId: fetchState.id,
+            leaseToken: fetchState.leaseToken,
+            postReplyCycleId: fetchState.postReplyCycleId,
+            observedAt: parsed.observedAt,
+            serverDataUpdatedAt: parsed.serverDataUpdatedAt,
+            short: parsed.short,
+            weekly: parsed.weekly
+          },
+          fetchState
+        );
       })
       .catch((err) => {
         if (fetchState.timer) {
@@ -2454,6 +2572,7 @@
         }
         if (fetchState.settled || activeUsageFetch !== fetchState) return;
         fetchState.settled = true;
+        fetchState.fetching = false;
         activeUsageFetch = null;
         syncIsFetching();
 
@@ -2517,15 +2636,10 @@
     const isManual = reason === "manual";
     const reqId = "usage_" + INSTANCE_ID + "_" + ++reqCounter + "_" + nowMs;
     const sentAt = nowMs;
-    if (isManual) {
-      activeManualReqId = reqId;
-      clearManualSyncDisplay();
-    }
 
     const fetchState = {
       id: reqId,
       leaseToken: null,
-      isManual,
       fetching: isManual,
       sentAt,
       authuser,
@@ -2533,6 +2647,7 @@
       postReplyCycleId,
       controller: typeof AbortController === "function" ? new AbortController() : null,
       timer: null,
+      cancelMessage: null,
       abortedReason: null,
       settled: false
     };
@@ -2542,7 +2657,22 @@
       renderUI();
     }
 
-    safeSendMessage(
+    function releaseGrantedLease(res) {
+      if (res && res.allow === true) {
+        const tok =
+          typeof res.leaseToken === "string" && res.leaseToken
+            ? res.leaseToken
+            : fetchState.leaseToken || null;
+        safeSendMessage({
+          type: "release_usage_fetch",
+          authuser,
+          reqId: fetchState.id,
+          leaseToken: tok
+        });
+      }
+    }
+
+    const cancelClaim = safeSendMessage(
       {
         type: "claim_usage_fetch",
         authuser,
@@ -2551,18 +2681,12 @@
         force
       },
       (claimRes, claimErr) => {
-        if (claimRes && claimRes.allow && claimRes.leaseToken) {
+        fetchState.cancelMessage = null;
+        if (claimRes && claimRes.allow === true && typeof claimRes.leaseToken === "string" && claimRes.leaseToken) {
           fetchState.leaseToken = claimRes.leaseToken;
         }
         if (fetchState.settled || activeUsageFetch !== fetchState) {
-          if (claimRes && claimRes.allow) {
-            safeSendMessage({
-              type: "release_usage_fetch",
-              authuser,
-              reqId: fetchState.id,
-              leaseToken: fetchState.leaseToken || null
-            });
-          }
+          releaseGrantedLease(claimRes);
           return;
         }
         if (authuser !== getAuthIndex()) {
@@ -2570,25 +2694,20 @@
           renderUI();
           return;
         }
-        if (claimErr) {
-          const wasFetching = fetchState.fetching;
-          fetchState.settled = true;
-          fetchState.fetching = false;
-          activeUsageFetch = null;
-          syncIsFetching();
-          if (wasFetching) {
-            renderUI();
-          }
-          return;
-        }
-        if (claimRes && claimRes.allow === false) {
+
+        // 1. Explicit normal denial (in_flight / backoff / dedup recent) — not an error.
+        if (!claimErr && claimRes && claimRes.ok === true && claimRes.allow === false) {
           const wasFetching = fetchState.fetching;
           fetchState.settled = true;
           fetchState.fetching = false;
           activeUsageFetch = null;
           syncIsFetching();
           let stateChanged = false;
-          if (claimRes.quota && isQuotaNotOlderThanCurrent(claimRes.quota)) {
+          if (
+            claimRes.quota &&
+            Number(claimRes.quota.authuser || 0) === authuser &&
+            isQuotaNotOlderThanCurrent(claimRes.quota)
+          ) {
             if (getQuotaObservedAt(claimRes.quota) > getQuotaObservedAt(currentQuota)) {
               stateChanged = true;
             }
@@ -2609,12 +2728,47 @@
           }
           return;
         }
-        fetchState.fetching = true;
+
+        // 2. Explicit valid authorization — start same-origin GET.
+        if (!claimErr && claimRes && claimRes.ok === true && claimRes.allow === true) {
+          fetchState.fetching = true;
+          syncIsFetching();
+          renderUI();
+          executeUsagePageFetch(fetchState, usageUrl);
+          return;
+        }
+
+        // 3. Disconnect, timeout, runtime.lastError, channel closed, or invalid response.
+        fetchState.settled = true;
+        fetchState.fetching = false;
+        activeUsageFetch = null;
         syncIsFetching();
+
+        const errCode =
+          claimErr && claimErr.code
+            ? claimErr.code
+            : claimRes && claimRes.ok === false
+              ? claimRes.error || claimRes.reason || "runtime_error"
+              : "runtime_error";
+
+        if (errCode === "context_invalidated") {
+          lastError = "context_invalidated";
+        } else if (isManual || !isSentBeforeCurrentQuota(fetchState.sentAt)) {
+          lastError = errCode;
+        }
         renderUI();
-        executeUsagePageFetch(fetchState, usageUrl);
+      },
+      {
+        timeoutMs: RUNTIME_MESSAGE_TIMEOUT_MS,
+        onLateResponse: (lateRes) => {
+          releaseGrantedLease(lateRes);
+        }
       }
     );
+
+    if (!fetchState.settled && activeUsageFetch === fetchState) {
+      fetchState.cancelMessage = cancelClaim;
+    }
     return true;
   }
 
@@ -2637,8 +2791,16 @@
         authuser: targetAuth,
         authPrefix: authPrefix !== undefined ? authPrefix : getAuthPrefix()
       },
-      (res) => {
+      (res, err) => {
         if (targetAuth !== getAuthIndex()) return;
+
+        if (err) {
+          if (err.code === "context_invalidated") {
+            lastError = "context_invalidated";
+          }
+          renderUI();
+          return;
+        }
 
         if (!res) {
           renderUI();
@@ -2681,7 +2843,6 @@
             currentQuota = res.quota;
           }
           lastError = res.reason;
-          clearManualSyncDisplay();
           renderUI();
           return;
         }
@@ -2858,8 +3019,13 @@
           applyPosition();
         }
         if (changes.quotaByAccount && changes.quotaByAccount.newValue) {
-          const mine = changes.quotaByAccount.newValue[String(getAuthIndex())];
-          if (mine) {
+          const authIndex = getAuthIndex();
+          const mine = changes.quotaByAccount.newValue[String(authIndex)];
+          if (
+            mine &&
+            Number(mine.authuser || 0) === authIndex &&
+            isQuotaNotOlderThanCurrent(mine)
+          ) {
             currentQuota = mine;
             if (!mine.error) {
               lastError = null;
@@ -2878,7 +3044,6 @@
               }
             } else if (!isFetching) {
               lastError = mine.error;
-              clearManualSyncDisplay();
             }
             renderUI();
           }
@@ -3571,19 +3736,52 @@
 
   function openUsageInNewTab() {
     const targetUrl = getUsagePageUrl();
-    safeSendMessage(
-      { type: "open_usage_tab", url: targetUrl },
-      (res, err) => {
-        if (err || !res || !res.ok) {
-          window.open(targetUrl, "_blank", "noopener");
-        }
-      }
-    );
+    try {
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    } catch (_) {}
   }
 
   function bindInteractions() {
     wrapperEl.addEventListener("mouseenter", showPopover);
     wrapperEl.addEventListener("mouseleave", scheduleHidePopover);
+
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+    let moved = false;
+    let activePointerId = null;
+    let suppressNextClick = false;
+    let suppressClickTimer = null;
+
+    function clearSuppressNextClick() {
+      suppressNextClick = false;
+      if (suppressClickTimer) {
+        clearTimeout(suppressClickTimer);
+        suppressClickTimer = null;
+      }
+    }
+
+    function markSuppressNextClick() {
+      suppressNextClick = true;
+      if (suppressClickTimer) clearTimeout(suppressClickTimer);
+      suppressClickTimer = setTimeout(() => {
+        suppressNextClick = false;
+        suppressClickTimer = null;
+      }, 0);
+    }
+
+    ballBtn.addEventListener("click", (e) => {
+      if (suppressNextClick) {
+        clearSuppressNextClick();
+        return;
+      }
+      if (isDragging) return;
+      if (e && typeof e.preventDefault === "function") {
+        e.preventDefault();
+      }
+      openUsageInNewTab();
+    });
 
     ballBtn.addEventListener("auxclick", (e) => {
       if (e.button === 1) {
@@ -3592,15 +3790,9 @@
       }
     });
 
-    let startX = 0;
-    let startY = 0;
-    let origLeft = 0;
-    let origTop = 0;
-    let moved = false;
-    let activePointerId = null;
-
     ballBtn.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
+      clearSuppressNextClick();
       activePointerId = e.pointerId;
       startX = e.clientX;
       startY = e.clientY;
@@ -3608,7 +3800,9 @@
       origLeft = rect.left;
       origTop = rect.top;
       moved = false;
-      ballBtn.setPointerCapture(e.pointerId);
+      try {
+        ballBtn.setPointerCapture(e.pointerId);
+      } catch (_) {}
     });
 
     ballBtn.addEventListener("pointermove", (e) => {
@@ -3647,6 +3841,7 @@
         ballBtn.releasePointerCapture(e.pointerId);
       } catch (_) {}
       activePointerId = null;
+      markSuppressNextClick();
 
       if (moved) {
         isDragging = false;
@@ -3663,6 +3858,7 @@
       activePointerId = null;
       isDragging = false;
       wrapperEl.classList.remove("is-dragging");
+      markSuppressNextClick();
     });
 
     window.addEventListener("resize", applyPosition);
@@ -3816,10 +4012,15 @@
       shortInfo.status === "active" || weeklyInfo.status === "active";
     const bothActive =
       shortInfo.status === "active" && weeklyInfo.status === "active";
+    const confirmedScope = getQuotaConfirmedScope(currentQuota);
     const weeklyOlderThanShort =
-      bothActive && shortInfo.obsTs - weeklyInfo.obsTs > PARTIAL_DIVERGENCE_MS;
+      bothActive &&
+      (shortInfo.obsTs - weeklyInfo.obsTs > PARTIAL_DIVERGENCE_MS ||
+        confirmedScope === "short_only");
     const shortOlderThanWeekly =
-      bothActive && weeklyInfo.obsTs - shortInfo.obsTs > PARTIAL_DIVERGENCE_MS;
+      bothActive &&
+      (weeklyInfo.obsTs - shortInfo.obsTs > PARTIAL_DIVERGENCE_MS ||
+        confirmedScope === "weekly_only");
 
     if (syncStatusEl) {
       const status = formatSyncStatus(nowMs, shortInfo, weeklyInfo);
@@ -3873,11 +4074,22 @@
     const authIndex = getAuthIndex();
     safeSendMessage(
       { type: "get_state", authuser: authIndex },
-      (res) => {
+      (res, err) => {
         if (authIndex !== getAuthIndex()) return;
+        if (err) {
+          if (err.code === "context_invalidated") {
+            lastError = "context_invalidated";
+            renderUI();
+          }
+          return;
+        }
         if (res && res.ok) {
           ballPosition = res.ballPosition || null;
-          if (res.quota && Number(res.quota.authuser || 0) === authIndex) {
+          if (
+            res.quota &&
+            Number(res.quota.authuser || 0) === authIndex &&
+            isQuotaNotOlderThanCurrent(res.quota)
+          ) {
             currentQuota = res.quota;
           }
           applyPosition();
