@@ -18,6 +18,7 @@ const USAGE_FETCH_LEASE_MS = 12 * 1000;
 const AUTO_FETCH_DEDUP_MS = 25 * 1000;
 const POST_REPLY_DEDUP_MS = 4 * 1000;
 const EXPIRY_FETCH_DEDUP_MS = 15 * 1000;
+const HOVER_FETCH_DEDUP_MS = 10 * 1000;
 const BASE_BACKOFF_MS = 15 * 1000;
 const RATE_LIMIT_BASE_BACKOFF_MS = 60 * 1000;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
@@ -462,6 +463,25 @@ function getQuotaLatestObservedAt(quota) {
     toFiniteNumber(quota.fetchedAt) || 0,
     getWindowObservedAt(quota.short),
     getWindowObservedAt(quota.weekly)
+  );
+}
+
+function getTrustedWindowObservedAt(win) {
+  if (!isTrustedWindow(win)) return 0;
+  const obs = toFiniteNumber(win.observedAt);
+  return obs !== null && obs > 0 ? obs : 0;
+}
+
+function getTrustedQuotaObservedAt(quota) {
+  if (!quota || typeof quota !== "object") return 0;
+  const shortTrusted = isTrustedWindow(quota.short);
+  const weeklyTrusted = isTrustedWindow(quota.weekly);
+  if (!shortTrusted && !weeklyTrusted) return 0;
+  const quotaObs = toFiniteNumber(quota.observedAt);
+  return Math.max(
+    quotaObs !== null && quotaObs > 0 ? quotaObs : 0,
+    getTrustedWindowObservedAt(quota.short),
+    getTrustedWindowObservedAt(quota.weekly)
   );
 }
 
@@ -1267,6 +1287,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         } else if (reason === "expiry") {
           if (coord.lastAttemptAt > 0 && nowMs - coord.lastAttemptAt < EXPIRY_FETCH_DEDUP_MS) {
+            return { ok: true, allow: false, reason: "recent", quota: prev };
+          }
+        } else if (reason === "hover") {
+          const hoverCooldownAnchor =
+            coord.lastAttemptAt > 0
+              ? coord.lastAttemptAt
+              : getTrustedQuotaObservedAt(prev);
+          if (
+            hoverCooldownAnchor > 0 &&
+            nowMs >= hoverCooldownAnchor &&
+            nowMs - hoverCooldownAnchor < HOVER_FETCH_DEDUP_MS
+          ) {
             return { ok: true, allow: false, reason: "recent", quota: prev };
           }
         } else if (bothActiveUnexpired && lastObs > 0 && nowMs - lastObs < AUTO_FETCH_DEDUP_MS) {

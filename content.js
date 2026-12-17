@@ -59,6 +59,8 @@
 
   // Usage-page preload fetch & DOM calibration state
   let activeUsageFetch = null;
+  let activeManualReqId = null;
+  let manualSyncDisplay = null;
   let lastUsageFetchStartedAt = 0;
   let localBackoffUntil = 0;
   let usageDomObserver = null;
@@ -94,6 +96,7 @@
   let shortMiniTrackEl = null;
   let shortMiniArcEl = null;
   let hoverHideTimer = null;
+  let isPopoverOpen = false;
   let isDragging = false;
 
   // ---- Account & Route helpers --------------------------------------------
@@ -1413,6 +1416,76 @@
     }
   }
 
+  function clearManualSyncDisplay() {
+    manualSyncDisplay = null;
+  }
+
+  function isIncomingWindowValidUnexpired(rawWin, nowMs) {
+    if (!rawWin || typeof rawWin !== "object") return false;
+    const usedPct = parseStrictFiniteNumber(rawWin.usedPct);
+    if (usedPct === null || usedPct < 0 || usedPct > 100) return false;
+    if (rawWin.resetsAt !== null && rawWin.resetsAt !== undefined) {
+      const resetsAt = parseStrictFiniteNumber(rawWin.resetsAt);
+      if (resetsAt === null || resetsAt <= nowMs) return false;
+    }
+    return true;
+  }
+
+  function isWindowConfirmedByManualObservation(returnedWin, incomingWin, expectedObsAt, nowMs) {
+    const info = classifyWindowForDisplay(returnedWin, nowMs);
+    if (info.status !== "active") return false;
+    if (info.obsTs < expectedObsAt) return false;
+    const incomingUsedPct = parseStrictFiniteNumber(incomingWin.usedPct);
+    if (
+      incomingUsedPct === null ||
+      typeof info.win.usedPct !== "number" ||
+      Math.abs(info.win.usedPct - incomingUsedPct) >= 1e-6
+    ) {
+      return false;
+    }
+    if (incomingWin.resetsAt !== null && incomingWin.resetsAt !== undefined) {
+      const incomingReset = parseStrictFiniteNumber(incomingWin.resetsAt);
+      if (
+        incomingReset === null ||
+        typeof info.win.resetsAt !== "number" ||
+        !Number.isFinite(info.win.resetsAt) ||
+        Math.abs(info.win.resetsAt - incomingReset) > 120 * 1000
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isManualSyncFullyConfirmed(payload, resQuota, expectedObsAt, nowMs) {
+    if (!resQuota || typeof resQuota !== "object") return false;
+    if (resQuota.error) return false;
+    const expectedAuth =
+      payload.authuser !== undefined ? Number(payload.authuser) : getAuthIndex();
+    if (expectedAuth !== getAuthIndex()) return false;
+    if (Number(resQuota.authuser || 0) !== expectedAuth) return false;
+    if (
+      !isIncomingWindowValidUnexpired(payload.short, nowMs) ||
+      !isIncomingWindowValidUnexpired(payload.weekly, nowMs)
+    ) {
+      return false;
+    }
+    return (
+      isWindowConfirmedByManualObservation(
+        resQuota.short,
+        payload.short,
+        expectedObsAt,
+        nowMs
+      ) &&
+      isWindowConfirmedByManualObservation(
+        resQuota.weekly,
+        payload.weekly,
+        expectedObsAt,
+        nowMs
+      )
+    );
+  }
+
   function forwardUsageCalibration(payload) {
     const authuser =
       payload.authuser !== undefined ? Number(payload.authuser) : getAuthIndex();
@@ -1424,7 +1497,9 @@
       payload.sentAt > 0
         ? payload.sentAt
         : null;
+    const payloadObservedAt = payload.observedAt || Date.now();
     const hasBothIncoming = Boolean(payload.short && payload.weekly);
+    const isManual = Boolean(payload.isManual);
     const cycleId =
       payload.postReplyCycleId !== undefined ? payload.postReplyCycleId : null;
 
@@ -1441,7 +1516,7 @@
         leaseToken: payload.leaseToken || null,
         short: payload.short || null,
         weekly: payload.weekly || null,
-        observedAt: payload.observedAt || Date.now(),
+        observedAt: payloadObservedAt,
         serverDataUpdatedAt:
           payload.serverDataUpdatedAt !== undefined
             ? payload.serverDataUpdatedAt
@@ -1453,11 +1528,22 @@
       },
       (res) => {
         if (authuser !== getAuthIndex()) return;
+        const isCurrentManualReq =
+          isManual &&
+          Boolean(payload.reqId) &&
+          payload.reqId === activeManualReqId;
+
         if (!res) {
+          if (isCurrentManualReq) {
+            clearManualSyncDisplay();
+          }
           renderUI();
           return;
         }
         if (res.ignored) {
+          if (isCurrentManualReq) {
+            clearManualSyncDisplay();
+          }
           if (
             res.quota &&
             getQuotaObservedAt(res.quota) > getQuotaObservedAt(currentQuota)
@@ -1471,20 +1557,50 @@
           return;
         }
         if (res.ok && res.quota) {
-          if (isQuotaNotOlderThanCurrent(res.quota)) {
+          const confirmNowMs = Date.now();
+          const appliedCurrent = isQuotaNotOlderThanCurrent(res.quota);
+          if (appliedCurrent) {
             currentQuota = res.quota;
             lastError = null;
             if (payload.fetchVerified) {
               localBackoffUntil = 0;
             }
           }
+          if (isCurrentManualReq) {
+            if (
+              appliedCurrent &&
+              isManualSyncFullyConfirmed(
+                payload,
+                res.quota,
+                payloadObservedAt,
+                confirmNowMs
+              )
+            ) {
+              manualSyncDisplay = {
+                authuser,
+                syncedAt: confirmNowMs,
+                shortDataTs: getWindowDataTimestamp(res.quota.short),
+                weeklyDataTs: getWindowDataTimestamp(res.quota.weekly)
+              };
+            } else {
+              clearManualSyncDisplay();
+            }
+          }
           if (!res.reobservedOnly) {
             maybeSatisfyPostReplyCycle(
               res.quota,
               hasBothIncoming,
-              Date.now(),
+              confirmNowMs,
               cycleId
             );
+          }
+          renderUI();
+          return;
+        }
+        if (isCurrentManualReq) {
+          clearManualSyncDisplay();
+          if (res.ok === false && !isFetching) {
+            lastError = res.error || "storage_error";
           }
           renderUI();
         }
@@ -1573,10 +1689,14 @@
       lastObservedPath = nextPath;
       clearPostReplyTimers();
       activePostReplyCycle = null;
+      activeManualReqId = null;
+      clearManualSyncDisplay();
       abortActiveUsageFetch("account_changed");
       currentQuota = null;
       lastError = null;
       localBackoffUntil = 0;
+      lastUsageFetchStartedAt = 0;
+      lastExpiryFetchAt = 0;
       lastUsageFingerprint = null;
       syncUsagePageObserver();
       loadInitialState();
@@ -1751,6 +1871,17 @@
     return diffHour + " 小时前更新";
   }
 
+  function formatRelativeSynced(ts, nowMs) {
+    const diffMs = Math.max(0, nowMs - Number(ts));
+    const diffSec = Math.floor(diffMs / 1000);
+    if (diffSec < 15) return "刚刚同步";
+    if (diffSec < 60) return diffSec + " 秒前同步";
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return diffMin + " 分钟前同步";
+    const diffHour = Math.floor(diffMin / 60);
+    return diffHour + " 小时前同步";
+  }
+
   function formatCompactAge(ts, nowMs) {
     const diffMs = Math.max(0, nowMs - Number(ts));
     const diffSec = Math.floor(diffMs / 1000);
@@ -1773,12 +1904,14 @@
     }
 
     if (lastError === "signed_out") {
+      clearManualSyncDisplay();
       return hasDisplayable
         ? { text: "请先登录 · 显示上次数据", isWarn: false }
         : { text: "请先登录 Gemini", isWarn: true };
     }
 
     if (lastError !== null) {
+      clearManualSyncDisplay();
       if (lastError === "rate_limited") {
         return hasDisplayable
           ? { text: "请求受限 · 显示上次数据", isWarn: false }
@@ -1795,6 +1928,7 @@
     }
 
     if (activeList.length === 0) {
+      clearManualSyncDisplay();
       if (shortInfo.status === "expired" || weeklyInfo.status === "expired") {
         return { text: "额度已到期 · 待同步", isWarn: false };
       }
@@ -1805,6 +1939,7 @@
     }
 
     if (activeList.length === 1) {
+      clearManualSyncDisplay();
       return {
         text: "部分更新 · " + formatCompactAge(activeList[0].dataTs, nowMs),
         isWarn: false
@@ -1813,10 +1948,26 @@
 
     const obsDiff = Math.abs(shortInfo.obsTs - weeklyInfo.obsTs);
     if (obsDiff > PARTIAL_DIVERGENCE_MS) {
+      clearManualSyncDisplay();
       return {
         text: "部分更新 · 含上次数据",
         isWarn: false
       };
+    }
+
+    if (manualSyncDisplay) {
+      const authMatches = manualSyncDisplay.authuser === getAuthIndex();
+      const hasNewerRealData =
+        shortInfo.dataTs > manualSyncDisplay.shortDataTs ||
+        weeklyInfo.dataTs > manualSyncDisplay.weeklyDataTs;
+      if (!authMatches || hasNewerRealData) {
+        clearManualSyncDisplay();
+      } else {
+        return {
+          text: formatRelativeSynced(manualSyncDisplay.syncedAt, nowMs),
+          isWarn: false
+        };
+      }
     }
 
     const dataDiff = Math.abs(shortInfo.dataTs - weeklyInfo.dataTs);
@@ -1888,14 +2039,23 @@
   }
 
   function maybeTriggerExpiryRefetch(nowMs) {
-    if (!currentQuota || isFetching) return;
-    if (document.visibilityState !== "visible") return;
+    if (!currentQuota || isFetching || activeUsageFetch) return false;
+    if (document.visibilityState !== "visible") return false;
+    if (localBackoffUntil > nowMs) return false;
     const shortExpired = isWindowExpired(currentQuota.short, nowMs);
     const weeklyExpired = isWindowExpired(currentQuota.weekly, nowMs);
-    if (!shortExpired && !weeklyExpired) return;
-    if (nowMs - lastExpiryFetchAt < EXPIRY_REFETCH_COOLDOWN_MS) return;
+    if (!shortExpired && !weeklyExpired) return false;
+    if (nowMs - lastExpiryFetchAt < EXPIRY_REFETCH_COOLDOWN_MS) return false;
     lastExpiryFetchAt = nowMs;
-    requestQuotaFromBridge({ reason: "expiry" });
+    return requestQuotaFromBridge({ reason: "expiry" });
+  }
+
+  function maybeTriggerHoverRefetch(nowMs) {
+    if (isDragging) return false;
+    if (document.visibilityState !== "visible") return false;
+    if (activeUsageFetch || isFetching) return false;
+    if (localBackoffUntil > nowMs) return false;
+    return requestQuotaFromBridge({ reason: "hover" });
   }
 
   // ---- Communication with MAIN-world bridge & Background ------------------
@@ -2011,6 +2171,7 @@
         }
         if (!isFetching || err) {
           lastError = errorCode;
+          clearManualSyncDisplay();
         }
         renderUI();
       }
@@ -2092,11 +2253,18 @@
     }
   }
 
+  function syncIsFetching() {
+    isFetching =
+      Boolean(activeUsageFetch && activeUsageFetch.fetching) ||
+      pendingRequests.size > 0;
+  }
+
   function abortActiveUsageFetch(reason) {
     const state = activeUsageFetch;
     if (!state) return;
     activeUsageFetch = null;
     state.settled = true;
+    state.fetching = false;
     state.abortedReason = reason || "aborted";
     if (state.timer) {
       clearTimeout(state.timer);
@@ -2115,7 +2283,7 @@
         leaseToken: state.leaseToken
       });
     }
-    isFetching = pendingRequests.size > 0;
+    syncIsFetching();
   }
 
   function executeUsagePageFetch(fetchState, usageUrl) {
@@ -2132,7 +2300,7 @@
     } catch (_) {
       fetchState.settled = true;
       activeUsageFetch = null;
-      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+      syncIsFetching();
       reportErrorToBackground("invalid_usage_url", fetchState.sentAt, fetchState.authuser, {
         reqId: fetchState.id,
         leaseToken: fetchState.leaseToken
@@ -2145,7 +2313,7 @@
       fetchState.settled = true;
       fetchState.abortedReason = "timeout";
       activeUsageFetch = null;
-      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+      syncIsFetching();
       if (fetchState.controller && typeof fetchState.controller.abort === "function") {
         try {
           fetchState.controller.abort();
@@ -2193,7 +2361,7 @@
       if (fetchState.timer) clearTimeout(fetchState.timer);
       fetchState.settled = true;
       activeUsageFetch = null;
-      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+      syncIsFetching();
       reportErrorToBackground("fetch_unavailable", fetchState.sentAt, fetchState.authuser, {
         reqId: fetchState.id,
         leaseToken: fetchState.leaseToken
@@ -2259,12 +2427,13 @@
 
         fetchState.settled = true;
         activeUsageFetch = null;
-        isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+        syncIsFetching();
         localBackoffUntil = 0;
 
         forwardUsageCalibration({
           source: "usage_api",
           fetchVerified: true,
+          isManual: Boolean(fetchState.isManual),
           authuser: fetchState.authuser,
           authPrefix: fetchState.authPrefix,
           sentAt: fetchState.sentAt,
@@ -2286,7 +2455,7 @@
         if (fetchState.settled || activeUsageFetch !== fetchState) return;
         fetchState.settled = true;
         activeUsageFetch = null;
-        isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+        syncIsFetching();
 
         if (fetchState.authuser !== getAuthIndex()) {
           safeSendMessage({
@@ -2328,31 +2497,36 @@
     const usageUrl = getUsagePageUrl();
 
     if (activeUsageFetch) {
-      if (!force) return;
+      if (!force) return false;
       abortActiveUsageFetch("superseded");
     }
 
     if (!force) {
-      if (localBackoffUntil > nowMs) return;
+      if (localBackoffUntil > nowMs) return false;
       if (
         reason === "post_reply" &&
         lastUsageFetchStartedAt > 0 &&
         nowMs - lastUsageFetchStartedAt < POST_REPLY_LOCAL_DEDUP_MS
       ) {
-        return;
+        return false;
       }
     } else {
       localBackoffUntil = 0;
     }
 
+    const isManual = reason === "manual";
     const reqId = "usage_" + INSTANCE_ID + "_" + ++reqCounter + "_" + nowMs;
     const sentAt = nowMs;
-    isFetching = true;
-    renderUI();
+    if (isManual) {
+      activeManualReqId = reqId;
+      clearManualSyncDisplay();
+    }
 
     const fetchState = {
       id: reqId,
       leaseToken: null,
+      isManual,
+      fetching: isManual,
       sentAt,
       authuser,
       authPrefix,
@@ -2363,6 +2537,10 @@
       settled: false
     };
     activeUsageFetch = fetchState;
+    syncIsFetching();
+    if (isManual) {
+      renderUI();
+    }
 
     safeSendMessage(
       {
@@ -2393,19 +2571,30 @@
           return;
         }
         if (claimErr) {
+          const wasFetching = fetchState.fetching;
           fetchState.settled = true;
+          fetchState.fetching = false;
           activeUsageFetch = null;
-          isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
-          renderUI();
+          syncIsFetching();
+          if (wasFetching) {
+            renderUI();
+          }
           return;
         }
         if (claimRes && claimRes.allow === false) {
+          const wasFetching = fetchState.fetching;
           fetchState.settled = true;
+          fetchState.fetching = false;
           activeUsageFetch = null;
-          isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+          syncIsFetching();
+          let stateChanged = false;
           if (claimRes.quota && isQuotaNotOlderThanCurrent(claimRes.quota)) {
+            if (getQuotaObservedAt(claimRes.quota) > getQuotaObservedAt(currentQuota)) {
+              stateChanged = true;
+            }
             currentQuota = claimRes.quota;
-            if (!claimRes.quota.error) {
+            if (!claimRes.quota.error && claimRes.reason !== "backoff") {
+              if (lastError !== null) stateChanged = true;
               lastError = null;
             }
           }
@@ -2415,12 +2604,18 @@
               Date.now() + claimRes.retryAfterMs
             );
           }
-          renderUI();
+          if (wasFetching || stateChanged) {
+            renderUI();
+          }
           return;
         }
+        fetchState.fetching = true;
+        syncIsFetching();
+        renderUI();
         executeUsagePageFetch(fetchState, usageUrl);
       }
     );
+    return true;
   }
 
   function forwardRowsToBackground(rows, complete, source, authuser, authPrefix, sentAt) {
@@ -2486,6 +2681,7 @@
             currentQuota = res.quota;
           }
           lastError = res.reason;
+          clearManualSyncDisplay();
           renderUI();
           return;
         }
@@ -2505,7 +2701,7 @@
         const dropped = pendingRequests.get(msg.id);
         clearTimeout(dropped.timer);
         pendingRequests.delete(msg.id);
-        isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+        syncIsFetching();
         renderUI();
       }
       return;
@@ -2618,7 +2814,7 @@
       }
       clearTimeout(pending.timer);
       pendingRequests.delete(msg.id);
-      isFetching = Boolean(activeUsageFetch) || pendingRequests.size > 0;
+      syncIsFetching();
 
       if (pending.authuser !== getAuthIndex()) {
         renderUI();
@@ -2682,6 +2878,7 @@
               }
             } else if (!isFetching) {
               lastError = mine.error;
+              clearManualSyncDisplay();
             }
             renderUI();
           }
@@ -3304,6 +3501,7 @@
     shadow.appendChild(wrapperEl);
     document.body.appendChild(hostEl);
 
+    isPopoverOpen = false;
     currentTheme = null;
     applyThemeNow();
     ensureThemeObservers();
@@ -3313,6 +3511,24 @@
   }
 
   // ---- Hover, Drag & Click Interactions -----------------------------------
+  function getPopoverOpenState() {
+    if (!popoverEl) return false;
+    if (popoverEl.classList && typeof popoverEl.classList.contains === "function") {
+      return popoverEl.classList.contains("is-open");
+    }
+    return isPopoverOpen;
+  }
+
+  function setPopoverOpen(open) {
+    isPopoverOpen = Boolean(open);
+    if (!popoverEl) return;
+    if (isPopoverOpen) {
+      popoverEl.classList.add("is-open");
+    } else {
+      popoverEl.classList.remove("is-open");
+    }
+  }
+
   function updatePopoverPlacement() {
     if (!wrapperEl || !popoverEl) return;
     const rect = wrapperEl.getBoundingClientRect();
@@ -3330,16 +3546,26 @@
       clearTimeout(hoverHideTimer);
       hoverHideTimer = null;
     }
+    const wasOpen = getPopoverOpenState();
+    checkRouteChange();
     updatePopoverPlacement();
-    maybeTriggerExpiryRefetch(Date.now());
+    setPopoverOpen(true);
     renderUI();
-    popoverEl.classList.add("is-open");
+
+    if (!wasOpen) {
+      const nowMs = Date.now();
+      const triggeredExpiry = maybeTriggerExpiryRefetch(nowMs);
+      if (!triggeredExpiry) {
+        maybeTriggerHoverRefetch(nowMs);
+      }
+    }
   }
 
   function scheduleHidePopover() {
     if (hoverHideTimer) clearTimeout(hoverHideTimer);
     hoverHideTimer = setTimeout(() => {
-      if (popoverEl) popoverEl.classList.remove("is-open");
+      hoverHideTimer = null;
+      setPopoverOpen(false);
     }, 150);
   }
 
@@ -3394,7 +3620,11 @@
         moved = true;
         isDragging = true;
         wrapperEl.classList.add("is-dragging");
-        if (popoverEl) popoverEl.classList.remove("is-open");
+        if (hoverHideTimer) {
+          clearTimeout(hoverHideTimer);
+          hoverHideTimer = null;
+        }
+        setPopoverOpen(false);
       }
 
       if (moved) {
