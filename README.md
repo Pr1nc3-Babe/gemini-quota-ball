@@ -8,7 +8,7 @@
 
 ## 简体中文
 
-在 [Gemini 网页版](https://gemini.google.com/) 聊天时，悬浮球用两段圆弧显示你的**剩余额度**。设计灵感来自 Windows 版 Codex 的额度预览球。
+在 [Gemini 网页版](https://gemini.google.com/) 聊天时，悬浮球用两段圆弧显示你的**剩余额度**。设计灵感来自 Codex 的额度预览球。
 
 ### 如何看懂悬浮球
 
@@ -51,7 +51,7 @@
 
 ## English
 
-Gemini Quota Ball shows **how much quota you have left** while you chat on [Gemini](https://gemini.google.com/). The design takes inspiration from the quota indicator in Codex for Windows.
+Gemini Quota Ball shows **how much quota you have left** while you chat on [Gemini](https://gemini.google.com/). The design takes inspiration from the quota indicator in Codex.
 
 ### Reading the indicator
 
