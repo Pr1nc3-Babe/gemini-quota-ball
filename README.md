@@ -12,7 +12,7 @@
 
 <p align="center">
   <img src="docs/images/usage.gif" width="46%" alt="深色模式下悬停并刷新额度 · Hover and refresh in dark mode">
-  <img src="docs/images/light.png" width="46%" alt="浅色模式下的额度卡片 · Quota card in light mode">
+  <img src="docs/images/light.png" width="46%" alt="英文浅色界面 · English quota card in light mode">
 </p>
 <p align="center">
   <sub>演示使用模拟额度 · Sample data &nbsp;·&nbsp; <a href="docs/images/dark.png">深色截图 · Dark screenshot</a></sub>
@@ -21,6 +21,8 @@
 ## 简体中文
 
 在 [Gemini 网页版](https://gemini.google.com/) 聊天时，悬浮球用两段圆弧显示你的**剩余额度**。设计灵感来自 Codex 的额度预览球。
+
+**界面语言**跟随 Gemini 网页。中文页面显示简体中文，其他语言的页面显示英文。网页未指定有效语言时，扩展会参考浏览器语言。切换页面语言时，已展开的卡片会同步切换，无需单独设置。
 
 ### 如何看懂悬浮球
 
@@ -47,7 +49,7 @@
 
 - **将鼠标悬停在球上**，查看两项剩余额度。卡片展开时会尝试同步，距上次请求不足 10 秒时会跳过。若 Gemini 提供了重置时间，卡片还会显示倒计时。点击卡片上的刷新图标可立即请求更新。
 - **点击悬浮球**会在新标签页打开 [Gemini 用量页](https://gemini.google.com/usage)，原对话保持打开。
-- **拖动悬浮球**可调整位置。扩展会记住你上次放置的位置，并适配浅色和深色主题。
+- **拖动悬浮球**可调整位置。扩展会记住你上次放置的位置，并适配浅色和深色主题。窗口较小时，卡片会自动调整位置。若空间不足，可在卡片内滚动查看两项额度。
 
 「刚刚同步」表示刚刚成功确认了两项额度，即使数值没有变化。看到「扩展已断开，请刷新本页」时，请先保存未发送的内容，再刷新当前标签页。
 
@@ -71,6 +73,8 @@
 
 Gemini Quota Ball shows **how much quota you have left** while you chat on [Gemini](https://gemini.google.com/). The design takes inspiration from the quota indicator in Codex.
 
+**Interface language** follows the Gemini page. Chinese pages show Simplified Chinese, and other languages use English. If the page has no valid language tag, the extension checks your browser language. The open card updates automatically when the page language changes.
+
 ### Reading the indicator
 
 | Position | Meaning |
@@ -81,11 +85,11 @@ Gemini Quota Ball shows **how much quota you have left** while you chat on [Gemi
 
 Each arc gets shorter as you use your quota. It starts green, turns amber at 50% remaining, and turns red at 20%.
 
-The extension currently uses Chinese labels. If Gemini reports **4% used** for the week, the indicator shows **96% 可用** (96% available). A reading of `--%` means the extension cannot confirm the current quota. A reading of `0%` means the quota is exhausted.
+If Gemini reports **4% used** for the week, the indicator shows **96% left**. A reading of `--%` means the extension cannot confirm the current quota. A reading of `0%` means the quota is exhausted.
 
 ### Installation and updates
 
-1. Download and extract the project ZIP, or clone the repository.
+1. Under **Assets** on the [latest release](https://github.com/Pr1nc3-Babe/gemini-quota-ball/releases/latest), download the ZIP whose name starts with `gemini-quota-ball-v` and extract it, or clone the repository.
 2. Open `chrome://extensions/` in Chrome or `edge://extensions/` in Edge and turn on **Developer mode**.
 3. Click **Load unpacked** and select the folder that directly contains `manifest.json`.
 4. Open or refresh a Gemini chat tab.
@@ -96,9 +100,9 @@ The extension currently uses Chinese labels. If Gemini reports **4% used** for t
 
 - **Hover** to see both remaining percentages and reset countdowns when available. Opening the card triggers a sync attempt with a 10-second cooldown. Click the refresh icon on the card to request an update.
 - **Click the ball** to open [Gemini usage](https://gemini.google.com/usage) in a new tab. Your chat stays open.
-- **Drag the ball** to reposition it. The extension remembers its position and adapts to light and dark themes.
+- **Drag the ball** to reposition it. The extension remembers its position and adapts to light and dark themes. In small windows, the card adjusts its position. If space is tight, scroll inside the card to see both limits.
 
-“刚刚同步” (just synced) means the extension confirmed both quotas, even if the values stayed the same. If you see “扩展已断开，请刷新本页” (extension disconnected), save any unsent text and reload the tab.
+“Synced just now” means the extension confirmed both quotas, even if the values stayed the same. If you see “Disconnected · Reload tab”, save any unsent text and reload the tab.
 
 Opening a chat is usually enough. The extension requests quota data on page load, checks every minute while the tab is visible, and tries to refresh when it detects that Gemini has finished responding. Gemini’s usage data can lag behind your activity.
 

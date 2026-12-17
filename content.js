@@ -18,6 +18,14 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const HOST_ID = "gemini-quota-ball-root";
   const BALL_SIZE = 52;
+  const POPOVER_DEFAULT_WIDTH = 292;
+  const POPOVER_FALLBACK_HEIGHT = 176;
+  const POPOVER_GAP = 12;
+  const POPOVER_MIN_GAP = 6;
+  const POPOVER_TIGHT_GAP = 4;
+  const POPOVER_MARGIN = 10;
+  const POPOVER_MIN_MARGIN = 8;
+  const POPOVER_TIGHT_MARGIN = 4;
 
   const POLL_ACTIVE_MS = 60 * 1000;
   const COUNTDOWN_TICK_MS = 15 * 1000;
@@ -68,11 +76,15 @@
   let lastObservedPath = location.pathname;
   let lastObservedAuth = getAuthIndex();
 
-  // Theme state
+  // Theme & UI locale state
   let currentTheme = null;
   let themeRafPending = false;
   let themeObserver = null;
   let observedBodyEl = null;
+  let currentLocale = "zh";
+  let localeAppliedToWidget = false;
+  let localeObserver = null;
+  let observedLangEl = null;
 
   // UI element references
   let hostEl = null;
@@ -84,12 +96,16 @@
   let upperArcEl = null;
   let lowerArcEl = null;
   let popoverEl = null;
+  let captionEl = null;
   let syncStatusEl = null;
   let refreshBtnEl = null;
+  let modelTitleEl = null;
+  let weeklyTitleEl = null;
   let weeklyPctTextEl = null;
   let weeklyResetTextEl = null;
   let weeklyMiniTrackEl = null;
   let weeklyMiniArcEl = null;
+  let shortTitleEl = null;
   let shortPctTextEl = null;
   let shortResetTextEl = null;
   let shortMiniTrackEl = null;
@@ -97,6 +113,13 @@
   let hoverHideTimer = null;
   let isPopoverOpen = false;
   let isDragging = false;
+  let placementRafPending = false;
+  let isUpdatingPopoverPlacement = false;
+  let popoverResizeObserver = null;
+  let observedPopoverEl = null;
+  let lastResizeObserverSize = null;
+  let lastPopoverContentKey = "";
+  let windowResizeBound = false;
 
   // ---- Account & Route helpers --------------------------------------------
   function getAuthPrefix() {
@@ -1741,7 +1764,7 @@
     }
 
     scheduleUsageDomScan(250);
-    if (!usageDomObserver && document.body) {
+    if (!usageDomObserver && document.body && typeof MutationObserver === "function") {
       usageDomObserver = new MutationObserver((mutations) => {
         for (let i = 0; i < mutations.length; i++) {
           const target = mutations[i].target;
@@ -1915,9 +1938,11 @@
     };
 
     if (!themeObserver) {
-      themeObserver = new MutationObserver(scheduleThemeSync);
-      if (document.documentElement) {
-        themeObserver.observe(document.documentElement, observerOpts);
+      if (typeof MutationObserver === "function") {
+        themeObserver = new MutationObserver(scheduleThemeSync);
+        if (document.documentElement) {
+          themeObserver.observe(document.documentElement, observerOpts);
+        }
       }
       try {
         if (window.matchMedia) {
@@ -1929,44 +1954,295 @@
       } catch (_) {}
     }
 
-    if (document.body && observedBodyEl !== document.body) {
+    if (themeObserver && document.body && observedBodyEl !== document.body) {
       observedBodyEl = document.body;
       themeObserver.observe(document.body, observerOpts);
     }
   }
 
+  // ---- UI Localization (Simplified Chinese & Natural English) -------------
+  const UI_STRINGS = {
+    zh: {
+      containerLang: "zh-CN",
+      openUsageAria: "查看 Gemini 实时用量额度",
+      usageCaption: "用量",
+      refreshUsageTitle: "立即刷新实时额度",
+      refreshUsageAria: "立即刷新实时额度",
+      modelTitle: "Gemini 模型",
+      weeklyLimitTitle: "每周限额",
+      shortLimitTitle: "5 小时限额",
+      pctUnknown: "--% 可用",
+      pctZero: "0% 可用",
+      pctLeft: (pct) => pct + "% 可用",
+      updatedJustNow: "刚刚更新",
+      updatedSecAgo: (n) => n + " 秒前更新",
+      updatedMinAgo: (n) => n + " 分钟前更新",
+      updatedHourAgo: (n) => n + " 小时前更新",
+      syncedJustNow: "刚刚同步",
+      syncedSecAgo: (n) => n + " 秒前同步",
+      syncedMinAgo: (n) => n + " 分钟前同步",
+      syncedHourAgo: (n) => n + " 小时前同步",
+      compactJustNow: "刚刚",
+      compactSecAgo: (n) => n + " 秒前",
+      compactMinAgo: (n) => n + " 分钟前",
+      compactHourAgo: (n) => n + " 小时前",
+      statusSyncing: "正在同步…",
+      statusDisconnected: "扩展已断开，请刷新本页",
+      statusSignedOutCached: "请先登录 · 显示上次数据",
+      statusSignedOut: "请先登录 Gemini",
+      statusRuntimeTimeout: "后台超时 · 稍后重试",
+      statusRuntimeTimeoutTitle: "后台超时 · 稍后重试",
+      statusRuntimeError: "后台异常 · 稍后重试",
+      statusRuntimeErrorTitle: "后台异常 · 稍后重试",
+      statusRateLimitedCached: "请求受限 · 显示上次数据",
+      statusRateLimited: "请求受限 · 稍后重试",
+      statusUnclassifiedCached: "未识别新数据 · 显示上次数据",
+      statusUnclassified: "暂未识别额度",
+      statusSyncFailedCached: "同步失败 · 显示上次数据",
+      statusSyncFailed: "同步失败",
+      statusExpired: "额度已到期 · 待同步",
+      statusLegacy: "旧缓存待确认",
+      statusWaiting: "等待同步…",
+      statusPartialAge: (age) => "部分更新 · " + age,
+      statusPartialStale: "部分更新 · 含上次数据",
+      rowDisconnected: "扩展已断开，请刷新本页",
+      rowSignedOut: "请先登录 Gemini",
+      rowSyncingLive: "正在同步实时额度…",
+      rowNoDataYet: "暂未获取到额度数据",
+      rowNoWindowData: "暂无该项额度数据",
+      rowWaitingData: "等待额度数据…",
+      rowResettingSyncing: "即将重置 · 正在同步…",
+      rowResetReachedPending: "重置时间已到 · 待同步",
+      rowResettingWaiting: "即将重置 · 等待刷新",
+      rowLegacyOpenUsage: "旧缓存待确认 · 请打开用量页",
+      rowLegacyPending: "待确认最新额度",
+      resetDaysHours: (d, h) =>
+        h > 0 ? d + " 天 " + h + " 小时后重置" : d + " 天后重置",
+      resetHoursMinutes: (h, m) =>
+        m > 0 ? h + " 小时 " + m + " 分钟后重置" : h + " 小时后重置",
+      resetMinutes: (m) => m + " 分钟后重置",
+      resetUnavailable: "未提供重置时间",
+      appendLastKnown: (base) => base + " · 上次数据"
+    },
+    en: {
+      containerLang: "en",
+      openUsageAria: "Open Gemini usage",
+      usageCaption: "Usage",
+      refreshUsageTitle: "Refresh usage",
+      refreshUsageAria: "Refresh usage",
+      modelTitle: "Gemini models",
+      weeklyLimitTitle: "Weekly limit",
+      shortLimitTitle: "5-hour limit",
+      pctUnknown: "--% left",
+      pctZero: "0% left",
+      pctLeft: (pct) => pct + "% left",
+      updatedJustNow: "Updated just now",
+      updatedSecAgo: (n) => "Updated " + n + "s ago",
+      updatedMinAgo: (n) => "Updated " + n + "m ago",
+      updatedHourAgo: (n) => "Updated " + n + "h ago",
+      syncedJustNow: "Synced just now",
+      syncedSecAgo: (n) => "Synced " + n + "s ago",
+      syncedMinAgo: (n) => "Synced " + n + "m ago",
+      syncedHourAgo: (n) => "Synced " + n + "h ago",
+      compactJustNow: "just now",
+      compactSecAgo: (n) => n + "s ago",
+      compactMinAgo: (n) => n + "m ago",
+      compactHourAgo: (n) => n + "h ago",
+      statusSyncing: "Syncing…",
+      statusDisconnected: "Disconnected · Reload tab",
+      statusSignedOutCached: "Sign in · Last known",
+      statusSignedOut: "Sign in to Gemini",
+      statusRuntimeTimeout: "Timed out · Retry",
+      statusRuntimeTimeoutTitle: "Background timed out · Try again later",
+      statusRuntimeError: "Sync error · Retry",
+      statusRuntimeErrorTitle: "Background error · Try again later",
+      statusRateLimitedCached: "Rate limited · Last known",
+      statusRateLimited: "Rate limited · Retry",
+      statusUnclassifiedCached: "Unrecognized · Last known",
+      statusUnclassified: "Usage unrecognized",
+      statusSyncFailedCached: "Sync failed · Last known",
+      statusSyncFailed: "Sync failed",
+      statusExpired: "Reset reached · Pending",
+      statusLegacy: "Cached · Pending",
+      statusWaiting: "Waiting to sync…",
+      statusPartialAge: (age) => "Partial sync · " + age,
+      statusPartialStale: "Partial sync · Last known",
+      rowDisconnected: "Disconnected · Reload tab",
+      rowSignedOut: "Sign in to Gemini",
+      rowSyncingLive: "Syncing live usage…",
+      rowNoDataYet: "Usage data unavailable",
+      rowNoWindowData: "No data for this limit",
+      rowWaitingData: "Waiting for usage…",
+      rowResettingSyncing: "Resetting · Syncing…",
+      rowResetReachedPending: "Reset reached · Pending",
+      rowResettingWaiting: "Resetting · Waiting",
+      rowLegacyOpenUsage: "Cached · Open usage page",
+      rowLegacyPending: "Pending live check",
+      resetDaysHours: (d, h) =>
+        h > 0 ? "Resets in " + d + "d " + h + "h" : "Resets in " + d + "d",
+      resetHoursMinutes: (h, m) =>
+        m > 0 ? "Resets in " + h + "h " + m + "m" : "Resets in " + h + "h",
+      resetMinutes: (m) => "Resets in " + m + "m",
+      resetUnavailable: "Reset time unavailable",
+      appendLastKnown: (base) => base + " · Last known"
+    }
+  };
+
+  function getRootLanguageTag() {
+    const root =
+      typeof document !== "undefined" && document
+        ? document.documentElement
+        : null;
+    if (!root) return "";
+    if (typeof root.lang === "string" && root.lang.trim()) {
+      return root.lang;
+    }
+    if (typeof root.getAttribute === "function") {
+      const attr = root.getAttribute("lang");
+      if (typeof attr === "string" && attr.trim()) {
+        return attr;
+      }
+    }
+    return "";
+  }
+
+  function resolveLocaleFromTag(rawTag) {
+    if (typeof rawTag !== "string") return null;
+    const normalized = rawTag.trim().replace(/_/g, "-").toLowerCase();
+    if (!normalized) return null;
+    if (!/^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/.test(normalized)) return null;
+    const primary = normalized.split("-")[0];
+    if (primary === "und" || primary === "zxx" || primary === "mul") {
+      return null;
+    }
+    return primary === "zh" ? "zh" : "en";
+  }
+
+  function detectUiLocale() {
+    const pageLocale = resolveLocaleFromTag(getRootLanguageTag());
+    if (pageLocale) return pageLocale;
+
+    let navLang = "";
+    try {
+      if (
+        typeof navigator !== "undefined" &&
+        navigator &&
+        typeof navigator.language === "string"
+      ) {
+        navLang = navigator.language;
+      }
+    } catch (_) {}
+    const navLocale = resolveLocaleFromTag(navLang);
+    if (navLocale) return navLocale;
+
+    return "zh";
+  }
+
+  function getUiStrings() {
+    return UI_STRINGS[currentLocale] || UI_STRINGS.zh;
+  }
+
+  function applyStaticLocaleTexts() {
+    const t = getUiStrings();
+    if (wrapperEl) {
+      wrapperEl.setAttribute("lang", t.containerLang);
+    }
+    if (ballBtn) {
+      ballBtn.setAttribute("aria-label", t.openUsageAria);
+    }
+    if (captionEl) {
+      captionEl.textContent = t.usageCaption;
+    }
+    if (refreshBtnEl) {
+      refreshBtnEl.title = t.refreshUsageTitle;
+      refreshBtnEl.setAttribute("aria-label", t.refreshUsageAria);
+    }
+    if (modelTitleEl) {
+      modelTitleEl.textContent = t.modelTitle;
+    }
+    if (weeklyTitleEl) {
+      weeklyTitleEl.textContent = t.weeklyLimitTitle;
+    }
+    if (shortTitleEl) {
+      shortTitleEl.textContent = t.shortLimitTitle;
+    }
+  }
+
+  function syncUiLocale(shouldRender) {
+    const next = detectUiLocale();
+    const changed = next !== currentLocale;
+    currentLocale = next;
+    if (changed || !localeAppliedToWidget) {
+      if (wrapperEl) {
+        applyStaticLocaleTexts();
+        localeAppliedToWidget = true;
+      }
+      if (changed && shouldRender && wrapperEl) {
+        renderUI();
+      }
+    }
+    return changed;
+  }
+
+  function ensureLocaleObserver() {
+    if (typeof MutationObserver !== "function") return;
+    const root =
+      typeof document !== "undefined" && document
+        ? document.documentElement
+        : null;
+    if (!root) return;
+    if (localeObserver && observedLangEl === root) return;
+    if (localeObserver) {
+      try {
+        localeObserver.disconnect();
+      } catch (_) {}
+    }
+    observedLangEl = root;
+    localeObserver = new MutationObserver(() => {
+      syncUiLocale(true);
+    });
+    localeObserver.observe(root, {
+      attributes: true,
+      attributeFilter: ["lang"],
+      subtree: false
+    });
+  }
+
   // ---- Formatting & Status helpers ----------------------------------------
   function formatRelativeUpdated(ts, nowMs) {
+    const t = getUiStrings();
     const diffMs = Math.max(0, nowMs - Number(ts));
     const diffSec = Math.floor(diffMs / 1000);
-    if (diffSec < 15) return "刚刚更新";
-    if (diffSec < 60) return diffSec + " 秒前更新";
+    if (diffSec < 15) return t.updatedJustNow;
+    if (diffSec < 60) return t.updatedSecAgo(diffSec);
     const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return diffMin + " 分钟前更新";
+    if (diffMin < 60) return t.updatedMinAgo(diffMin);
     const diffHour = Math.floor(diffMin / 60);
-    return diffHour + " 小时前更新";
+    return t.updatedHourAgo(diffHour);
   }
 
   function formatRelativeSynced(ts, nowMs) {
+    const t = getUiStrings();
     const diffMs = Math.max(0, nowMs - Number(ts));
     const diffSec = Math.floor(diffMs / 1000);
-    if (diffSec < 15) return "刚刚同步";
-    if (diffSec < 60) return diffSec + " 秒前同步";
+    if (diffSec < 15) return t.syncedJustNow;
+    if (diffSec < 60) return t.syncedSecAgo(diffSec);
     const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return diffMin + " 分钟前同步";
+    if (diffMin < 60) return t.syncedMinAgo(diffMin);
     const diffHour = Math.floor(diffMin / 60);
-    return diffHour + " 小时前同步";
+    return t.syncedHourAgo(diffHour);
   }
 
   function formatCompactAge(ts, nowMs) {
+    const t = getUiStrings();
     const diffMs = Math.max(0, nowMs - Number(ts));
     const diffSec = Math.floor(diffMs / 1000);
-    if (diffSec < 15) return "刚刚";
-    if (diffSec < 60) return diffSec + " 秒前";
+    if (diffSec < 15) return t.compactJustNow;
+    if (diffSec < 60) return t.compactSecAgo(diffSec);
     const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return diffMin + " 分钟前";
+    if (diffMin < 60) return t.compactMinAgo(diffMin);
     const diffHour = Math.floor(diffMin / 60);
-    return diffHour + " 小时前";
+    return t.compactHourAgo(diffHour);
   }
 
   function getQuotaLastSyncedAt(quota) {
@@ -1985,60 +2261,69 @@
   }
 
   function formatSyncStatus(nowMs, shortInfo, weeklyInfo) {
+    const t = getUiStrings();
     const activeList = [];
     if (shortInfo.status === "active") activeList.push(shortInfo);
     if (weeklyInfo.status === "active") activeList.push(weeklyInfo);
     const hasDisplayable = activeList.length > 0;
 
     if (isFetching) {
-      return { text: "正在同步…", isWarn: false };
+      return { text: t.statusSyncing, isWarn: false };
     }
 
     if (lastError === "context_invalidated") {
-      return { text: "扩展已断开，请刷新本页", isWarn: true };
+      return { text: t.statusDisconnected, isWarn: true };
     }
 
     if (lastError === "signed_out") {
       return hasDisplayable
-        ? { text: "请先登录 · 显示上次数据", isWarn: false }
-        : { text: "请先登录 Gemini", isWarn: true };
+        ? { text: t.statusSignedOutCached, isWarn: false }
+        : { text: t.statusSignedOut, isWarn: true };
     }
 
     if (lastError !== null) {
       if (lastError === "runtime_timeout") {
-        return { text: "后台超时 · 稍后重试", isWarn: !hasDisplayable };
+        return {
+          text: t.statusRuntimeTimeout,
+          title: t.statusRuntimeTimeoutTitle,
+          isWarn: !hasDisplayable
+        };
       }
       if (lastError === "runtime_error") {
-        return { text: "后台异常 · 稍后重试", isWarn: !hasDisplayable };
+        return {
+          text: t.statusRuntimeError,
+          title: t.statusRuntimeErrorTitle,
+          isWarn: !hasDisplayable
+        };
       }
       if (lastError === "rate_limited") {
         return hasDisplayable
-          ? { text: "请求受限 · 显示上次数据", isWarn: false }
-          : { text: "请求受限 · 稍后重试", isWarn: true };
+          ? { text: t.statusRateLimitedCached, isWarn: false }
+          : { text: t.statusRateLimited, isWarn: true };
       }
       if (lastError === "unclassified_quota") {
         return hasDisplayable
-          ? { text: "未识别新数据 · 显示上次数据", isWarn: false }
-          : { text: "暂未识别额度", isWarn: true };
+          ? { text: t.statusUnclassifiedCached, isWarn: false }
+          : { text: t.statusUnclassified, isWarn: true };
       }
       return hasDisplayable
-        ? { text: "同步失败 · 显示上次数据", isWarn: false }
-        : { text: "同步失败", isWarn: true };
+        ? { text: t.statusSyncFailedCached, isWarn: false }
+        : { text: t.statusSyncFailed, isWarn: true };
     }
 
     if (activeList.length === 0) {
       if (shortInfo.status === "expired" || weeklyInfo.status === "expired") {
-        return { text: "额度已到期 · 待同步", isWarn: false };
+        return { text: t.statusExpired, isWarn: false };
       }
       if (shortInfo.status === "legacy" || weeklyInfo.status === "legacy") {
-        return { text: "旧缓存待确认", isWarn: false };
+        return { text: t.statusLegacy, isWarn: false };
       }
-      return { text: "等待同步…", isWarn: false };
+      return { text: t.statusWaiting, isWarn: false };
     }
 
     if (activeList.length === 1) {
       return {
-        text: "部分更新 · " + formatCompactAge(activeList[0].dataTs, nowMs),
+        text: t.statusPartialAge(formatCompactAge(activeList[0].dataTs, nowMs)),
         isWarn: false
       };
     }
@@ -2051,7 +2336,7 @@
       confirmedScope === "weekly_only"
     ) {
       return {
-        text: "部分更新 · 含上次数据",
+        text: t.statusPartialStale,
         isWarn: false
       };
     }
@@ -2073,31 +2358,32 @@
   }
 
   function formatResetCountdown(info, nowMs, kind, hasAnyDisplayable, isOlderThanSibling) {
+    const t = getUiStrings();
     if (info.status === "missing") {
-      if (lastError === "context_invalidated") return "扩展已断开，请刷新本页";
-      if (lastError === "signed_out") return "请先登录 Gemini";
-      if (isFetching) return "正在同步实时额度…";
+      if (lastError === "context_invalidated") return t.rowDisconnected;
+      if (lastError === "signed_out") return t.rowSignedOut;
+      if (isFetching) return t.rowSyncingLive;
       if (lastError !== null && !hasAnyDisplayable) {
-        return "暂未获取到额度数据";
+        return t.rowNoDataYet;
       }
       if (hasAnyDisplayable) {
-        return "暂无该项额度数据";
+        return t.rowNoWindowData;
       }
-      return "等待额度数据…";
+      return t.rowWaitingData;
     }
 
     if (info.status === "expired") {
-      if (isFetching) return "即将重置 · 正在同步…";
-      if (lastError !== null) return "重置时间已到 · 待同步";
-      return "即将重置 · 等待刷新";
+      if (isFetching) return t.rowResettingSyncing;
+      if (lastError !== null) return t.rowResetReachedPending;
+      return t.rowResettingWaiting;
     }
 
     if (info.status === "legacy") {
-      if (lastError === "context_invalidated") return "扩展已断开，请刷新本页";
-      if (lastError === "signed_out") return "请先登录 Gemini";
-      if (isFetching) return "正在同步实时额度…";
-      if (lastError !== null) return "旧缓存待确认 · 请打开用量页";
-      return "待确认最新额度";
+      if (lastError === "context_invalidated") return t.rowDisconnected;
+      if (lastError === "signed_out") return t.rowSignedOut;
+      if (isFetching) return t.rowSyncingLive;
+      if (lastError !== null) return t.rowLegacyOpenUsage;
+      return t.rowLegacyPending;
     }
 
     const win = info.win;
@@ -2110,26 +2396,20 @@
       const minutes = totalMinutes % 60;
 
       if (days >= 1) {
-        baseText =
-          hours > 0
-            ? days + " 天 " + hours + " 小时后重置"
-            : days + " 天后重置";
+        baseText = t.resetDaysHours(days, hours);
       } else if (hours >= 1) {
-        baseText =
-          minutes > 0
-            ? hours + " 小时 " + minutes + " 分钟后重置"
-            : hours + " 小时后重置";
+        baseText = t.resetHoursMinutes(hours, minutes);
       } else {
-        baseText = minutes + " 分钟后重置";
+        baseText = t.resetMinutes(minutes);
       }
     } else if (win.resetsAtText) {
       baseText = win.resetsAtText;
     } else {
-      baseText = "未提供重置时间";
+      baseText = t.resetUnavailable;
     }
 
     if (lastError !== null || isOlderThanSibling) {
-      return baseText + " · 上次数据";
+      return t.appendLastKnown(baseText);
     }
     return baseText;
   }
@@ -3151,6 +3431,7 @@
 
     .gqb-ball {
       position: relative;
+      z-index: 1;
       width: 100%;
       height: 100%;
       border-radius: 50%;
@@ -3244,9 +3525,11 @@
     /* Hover Popover Card — Adaptive Light & Dark Theme */
     .gqb-popover {
       position: absolute;
+      z-index: 2;
       bottom: calc(100% + 12px);
       right: 0;
       width: 292px;
+      max-width: calc(100vw - 20px);
       padding: 14px 16px 15px;
       box-sizing: border-box;
       border-radius: 14px;
@@ -3256,9 +3539,12 @@
       backdrop-filter: blur(20px);
       -webkit-backdrop-filter: blur(20px);
       color: var(--gqb-text-primary);
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
       opacity: 0;
       visibility: hidden;
-      transform: translateY(6px) scale(0.97);
+      transform: translate3d(0, 6px, 0) scale(0.97);
       transform-origin: bottom right;
       transition:
         opacity 0.16s cubic-bezier(0.16, 1, 0.3, 1),
@@ -3270,13 +3556,6 @@
       pointer-events: none;
     }
 
-    .gqb-popover.is-open {
-      opacity: 1;
-      visibility: visible;
-      transform: translateY(0) scale(1);
-      pointer-events: auto;
-    }
-
     .gqb-popover.align-left {
       right: auto;
       left: 0;
@@ -3286,11 +3565,44 @@
     .gqb-popover.open-below {
       bottom: auto;
       top: calc(100% + 12px);
+      transform: translate3d(0, -6px, 0) scale(0.97);
       transform-origin: top right;
     }
 
     .gqb-popover.open-below.align-left {
       transform-origin: top left;
+    }
+
+    .gqb-popover.open-left {
+      transform: translate3d(6px, 0, 0) scale(0.97);
+    }
+
+    .gqb-popover.open-right {
+      transform: translate3d(-6px, 0, 0) scale(0.97);
+    }
+
+    .gqb-popover.is-open {
+      opacity: 1;
+      visibility: visible;
+      transform: translate3d(0, 0, 0) scale(1);
+      pointer-events: auto;
+    }
+
+    .gqb-popover.is-compact {
+      padding: 9px 12px 10px;
+    }
+
+    .gqb-popover.is-compact .gqb-pop-top {
+      margin-bottom: 4px;
+    }
+
+    .gqb-popover.is-compact .gqb-pop-model {
+      font-size: 13px;
+      margin-bottom: 7px;
+    }
+
+    .gqb-popover.is-compact .gqb-row + .gqb-row {
+      margin-top: 8px;
     }
 
     .gqb-pop-top {
@@ -3325,6 +3637,7 @@
       font-weight: 400;
       color: var(--gqb-text-muted);
       line-height: 1.3;
+      min-width: 0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -3389,6 +3702,7 @@
       display: flex;
       flex-direction: column;
       min-width: 0;
+      flex: 1;
     }
 
     .gqb-row-title {
@@ -3405,6 +3719,7 @@
       color: var(--gqb-text-muted);
       line-height: 1.35;
       margin-top: 2px;
+      overflow-wrap: break-word;
       transition: color 0.2s ease;
     }
 
@@ -3576,6 +3891,10 @@
     if (document.getElementById(HOST_ID)) return;
     if (!document.body) return;
 
+    currentLocale = detectUiLocale();
+    localeAppliedToWidget = false;
+    const t = getUiStrings();
+
     hostEl = document.createElement("div");
     hostEl.id = HOST_ID;
     shadow = hostEl.attachShadow({ mode: "open" });
@@ -3585,22 +3904,25 @@
     shadow.appendChild(styleNode);
 
     wrapperEl = el("div", "gqb-wrapper");
+    wrapperEl.setAttribute("lang", t.containerLang);
 
     ballBtn = el("button", "gqb-ball");
     ballBtn.type = "button";
-    ballBtn.setAttribute("aria-label", "查看 Gemini 实时用量额度");
+    ballBtn.setAttribute("aria-label", t.openUsageAria);
     ballBtn.appendChild(createBallSvg());
 
     popoverEl = el("div", "gqb-popover");
 
     const topBar = el("div", "gqb-pop-top");
-    const captionEl = el("span", "gqb-pop-caption", "用量");
+    captionEl = el("span", "gqb-pop-caption", t.usageCaption);
     const actionsEl = el("div", "gqb-pop-actions");
-    syncStatusEl = el("span", "gqb-sync-status", "正在同步…");
+    syncStatusEl = el("span", "gqb-sync-status", t.statusSyncing);
+    syncStatusEl.title = t.statusSyncing;
 
     refreshBtnEl = el("button", "gqb-refresh-btn");
     refreshBtnEl.type = "button";
-    refreshBtnEl.title = "立即刷新实时额度";
+    refreshBtnEl.title = t.refreshUsageTitle;
+    refreshBtnEl.setAttribute("aria-label", t.refreshUsageAria);
     refreshBtnEl.appendChild(createRefreshIconSvg());
     refreshBtnEl.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -3616,18 +3938,18 @@
     topBar.appendChild(captionEl);
     topBar.appendChild(actionsEl);
 
-    const modelTitleEl = el("div", "gqb-pop-model", "Gemini 模型");
+    modelTitleEl = el("div", "gqb-pop-model", t.modelTitle);
 
-    // Row 1: 每周限额
+    // Row 1: Weekly limit
     const weeklyRow = el("div", "gqb-row");
     const weeklyLeft = el("div", "gqb-row-left");
-    const weeklyTitle = el("div", "gqb-row-title", "每周限额");
-    weeklyResetTextEl = el("div", "gqb-row-sub", "正在同步实时额度…");
-    weeklyLeft.appendChild(weeklyTitle);
+    weeklyTitleEl = el("div", "gqb-row-title", t.weeklyLimitTitle);
+    weeklyResetTextEl = el("div", "gqb-row-sub", t.rowSyncingLive);
+    weeklyLeft.appendChild(weeklyTitleEl);
     weeklyLeft.appendChild(weeklyResetTextEl);
 
     const weeklyRight = el("div", "gqb-row-right");
-    weeklyPctTextEl = el("span", "gqb-row-pct", "--% 可用");
+    weeklyPctTextEl = el("span", "gqb-row-pct", t.pctUnknown);
     const weeklyRing = createMiniRing();
     weeklyMiniTrackEl = weeklyRing.track;
     weeklyMiniArcEl = weeklyRing.fill;
@@ -3637,16 +3959,16 @@
     weeklyRow.appendChild(weeklyLeft);
     weeklyRow.appendChild(weeklyRight);
 
-    // Row 2: 5 小时限额
+    // Row 2: 5-hour limit
     const shortRow = el("div", "gqb-row");
     const shortLeft = el("div", "gqb-row-left");
-    const shortTitle = el("div", "gqb-row-title", "5 小时限额");
-    shortResetTextEl = el("div", "gqb-row-sub", "正在同步实时额度…");
-    shortLeft.appendChild(shortTitle);
+    shortTitleEl = el("div", "gqb-row-title", t.shortLimitTitle);
+    shortResetTextEl = el("div", "gqb-row-sub", t.rowSyncingLive);
+    shortLeft.appendChild(shortTitleEl);
     shortLeft.appendChild(shortResetTextEl);
 
     const shortRight = el("div", "gqb-row-right");
-    shortPctTextEl = el("span", "gqb-row-pct", "--% 可用");
+    shortPctTextEl = el("span", "gqb-row-pct", t.pctUnknown);
     const shortRing = createMiniRing();
     shortMiniTrackEl = shortRing.track;
     shortMiniArcEl = shortRing.fill;
@@ -3666,10 +3988,15 @@
     shadow.appendChild(wrapperEl);
     document.body.appendChild(hostEl);
 
+    localeAppliedToWidget = true;
     isPopoverOpen = false;
     currentTheme = null;
+    lastPopoverContentKey = "";
+    lastResizeObserverSize = null;
     applyThemeNow();
     ensureThemeObservers();
+    ensureLocaleObserver();
+    ensurePopoverResizeObserver();
     bindInteractions();
     applyPosition();
     renderUI();
@@ -3694,15 +4021,467 @@
     }
   }
 
+  function getViewportSize() {
+    const docEl =
+      typeof document !== "undefined" && document
+        ? document.documentElement
+        : null;
+    const cw = docEl ? Number(docEl.clientWidth) : 0;
+    const ch = docEl ? Number(docEl.clientHeight) : 0;
+    const iw = typeof window !== "undefined" ? Number(window.innerWidth) : 0;
+    const ih = typeof window !== "undefined" ? Number(window.innerHeight) : 0;
+    const width =
+      Number.isFinite(cw) && cw > 0
+        ? Math.min(cw, Number.isFinite(iw) && iw > 0 ? iw : cw)
+        : Number.isFinite(iw) && iw > 0
+          ? iw
+          : 1280;
+    const height =
+      Number.isFinite(ch) && ch > 0
+        ? Math.min(ch, Number.isFinite(ih) && ih > 0 ? ih : ch)
+        : Number.isFinite(ih) && ih > 0
+          ? ih
+          : 800;
+    return { width, height };
+  }
+
+  function setStyleIfChanged(node, prop, val) {
+    if (!node || !node.style) return;
+    if (node.style[prop] !== val) {
+      node.style[prop] = val;
+    }
+  }
+
+  function getPopoverMargin(vw, vh) {
+    if (vw >= 200 && vh >= 200) {
+      return POPOVER_MARGIN;
+    }
+    return Math.min(
+      POPOVER_MIN_MARGIN,
+      Math.max(POPOVER_TIGHT_MARGIN, Math.floor(Math.min(vw, vh) / 20))
+    );
+  }
+
+  function shouldUseCompactPopover(ballRect, vw, vh) {
+    const margin = getPopoverMargin(vw, vh);
+    const minMargin = Math.min(POPOVER_MIN_MARGIN, margin);
+    const aboveRelaxed = ballRect.top - POPOVER_MIN_GAP - minMargin;
+    const belowRelaxed = vh - ballRect.bottom - POPOVER_MIN_GAP - minMargin;
+    const bestVert = Math.max(aboveRelaxed, belowRelaxed);
+    if (bestVert >= 120) return false;
+    const maxCardW = Math.max(0, vw - margin * 2);
+    const targetW =
+      maxCardW > 0
+        ? Math.min(POPOVER_DEFAULT_WIDTH, maxCardW)
+        : POPOVER_DEFAULT_WIDTH;
+    const sideSpace = Math.max(
+      ballRect.left - POPOVER_MIN_GAP - minMargin,
+      vw - ballRect.right - POPOVER_MIN_GAP - minMargin
+    );
+    const sideMaxH = vh - minMargin * 2;
+    if (sideSpace >= targetW && sideMaxH >= 150) return false;
+    return true;
+  }
+
+  function measurePopoverNaturalSize(maxAllowedWidth) {
+    const maxW = Math.max(0, Math.floor(maxAllowedWidth));
+    const maxWStr = maxW > 0 ? maxW + "px" : "";
+    setStyleIfChanged(popoverEl, "maxWidth", maxWStr);
+
+    // Measure natural height via offsetHeight + scrollHeight without clearing
+    // maxHeight so existing scrollTop is never reset during relayout.
+    const rawW = Number(popoverEl.offsetWidth);
+    const rawH = Number(popoverEl.offsetHeight);
+    const scrollH = Number(popoverEl.scrollHeight);
+    const clientH = Number(popoverEl.clientHeight);
+
+    const width =
+      Number.isFinite(rawW) && rawW > 0
+        ? maxW > 0
+          ? Math.min(rawW, maxW)
+          : rawW
+        : maxW > 0
+          ? Math.min(POPOVER_DEFAULT_WIDTH, maxW)
+          : POPOVER_DEFAULT_WIDTH;
+
+    let height =
+      Number.isFinite(rawH) && rawH > 0 ? rawH : POPOVER_FALLBACK_HEIGHT;
+    if (
+      Number.isFinite(scrollH) &&
+      scrollH > 0 &&
+      Number.isFinite(clientH) &&
+      clientH > 0
+    ) {
+      const borderY = Math.max(0, rawH - clientH);
+      height = Math.max(height, scrollH + borderY);
+    }
+
+    return { width, height, maxWStr };
+  }
+
+  function computePopoverPlacement(ballRect, cardW, cardH, vw, vh) {
+    const margin = getPopoverMargin(vw, vh);
+    const minMargin = Math.min(POPOVER_MIN_MARGIN, margin);
+    const maxCardW = Math.max(0, vw - margin * 2);
+    const maxCardH = Math.max(0, vh - margin * 2);
+    const minMarginMaxH = Math.max(0, vh - minMargin * 2);
+    let effectiveW = maxCardW > 0 ? Math.min(cardW, maxCardW) : cardW;
+
+    const ballCenterX = ballRect.left + ballRect.width / 2;
+    const ballCenterY = ballRect.top + ballRect.height / 2;
+    const minLeft = margin;
+    const maxLeft = Math.max(margin, vw - margin - effectiveW);
+
+    const rightAlignedLeft = ballRect.right - effectiveW;
+    const leftAlignedLeft = ballRect.left;
+    const rightFits =
+      rightAlignedLeft >= minLeft && ballRect.right <= vw - margin;
+    const leftFits =
+      leftAlignedLeft >= minLeft && leftAlignedLeft + effectiveW <= vw - margin;
+
+    let horizLeft;
+    let alignLeft = false;
+    if (ballCenterX >= vw / 2) {
+      if (rightFits) {
+        horizLeft = rightAlignedLeft;
+        alignLeft = false;
+      } else if (leftFits) {
+        horizLeft = leftAlignedLeft;
+        alignLeft = true;
+      } else {
+        horizLeft = Math.min(maxLeft, Math.max(minLeft, rightAlignedLeft));
+        alignLeft = horizLeft >= leftAlignedLeft;
+      }
+    } else {
+      if (leftFits) {
+        horizLeft = leftAlignedLeft;
+        alignLeft = true;
+      } else if (rightFits) {
+        horizLeft = rightAlignedLeft;
+        alignLeft = false;
+      } else {
+        horizLeft = Math.min(maxLeft, Math.max(minLeft, leftAlignedLeft));
+        alignLeft = horizLeft >= leftAlignedLeft;
+      }
+    }
+
+    const aboveFull = ballRect.top - POPOVER_GAP - margin;
+    const belowFull = vh - ballRect.bottom - POPOVER_GAP - margin;
+
+    let placement = "above";
+    let cardLeft = horizLeft;
+    let cardTop = margin;
+    let maxHeight = null;
+    let maxWidth = null;
+    let usedHMargin = effectiveW <= maxCardW ? margin : minMargin;
+    let usedVMargin = margin;
+
+    if (cardH <= aboveFull) {
+      placement = "above";
+      cardTop = ballRect.top - POPOVER_GAP - cardH;
+    } else if (cardH <= belowFull) {
+      placement = "below";
+      cardTop = ballRect.bottom + POPOVER_GAP;
+    } else {
+      const aboveRelaxed = ballRect.top - POPOVER_MIN_GAP - minMargin;
+      const belowRelaxed = vh - ballRect.bottom - POPOVER_MIN_GAP - minMargin;
+      const preferAbove = aboveRelaxed >= belowRelaxed;
+
+      if (preferAbove && cardH <= aboveRelaxed) {
+        placement = "above";
+        const gap = Math.max(
+          POPOVER_MIN_GAP,
+          Math.min(POPOVER_GAP, ballRect.top - margin - cardH)
+        );
+        cardTop = Math.max(minMargin, ballRect.top - gap - cardH);
+        usedVMargin = minMargin;
+      } else if (!preferAbove && cardH <= belowRelaxed) {
+        placement = "below";
+        const gap = Math.max(
+          POPOVER_MIN_GAP,
+          Math.min(POPOVER_GAP, vh - margin - ballRect.bottom - cardH)
+        );
+        cardTop = Math.min(vh - minMargin - cardH, ballRect.bottom + gap);
+        usedVMargin = minMargin;
+      } else {
+        const spaceLeftFull = ballRect.left - POPOVER_GAP - margin;
+        const spaceRightFull = vw - ballRect.right - POPOVER_GAP - margin;
+        const spaceLeftRelaxed = ballRect.left - POPOVER_MIN_GAP - minMargin;
+        const spaceRightRelaxed =
+          vw - ballRect.right - POPOVER_MIN_GAP - minMargin;
+        const canPlaceLeftFull =
+          spaceLeftRelaxed >= effectiveW && cardH <= minMarginMaxH;
+        const canPlaceRightFull =
+          spaceRightRelaxed >= effectiveW && cardH <= minMarginMaxH;
+
+        if (canPlaceLeftFull || canPlaceRightFull) {
+          const pickLeft =
+            canPlaceLeftFull &&
+            (!canPlaceRightFull || spaceLeftRelaxed >= spaceRightRelaxed);
+          placement = pickLeft ? "left" : "right";
+          const sideFull = pickLeft ? spaceLeftFull : spaceRightFull;
+          const sideGap = sideFull >= effectiveW ? POPOVER_GAP : POPOVER_MIN_GAP;
+          usedHMargin = sideFull >= effectiveW ? margin : minMargin;
+          cardLeft = pickLeft
+            ? ballRect.left - sideGap - effectiveW
+            : ballRect.right + sideGap;
+          usedVMargin = cardH <= maxCardH ? margin : minMargin;
+          const minTop = usedVMargin;
+          const maxTop = Math.max(usedVMargin, vh - usedVMargin - cardH);
+          cardTop = Math.min(maxTop, Math.max(minTop, ballCenterY - cardH / 2));
+          alignLeft = !pickLeft;
+        } else {
+          // Space is constrained on all sides: keep the popover strictly outside
+          // the floating ball and enable internal vertical scrolling.
+          let bestVertGap = POPOVER_MIN_GAP;
+          let bestVertMargin = minMargin;
+          let bestVertAbove = preferAbove;
+          let bestVertH = Math.floor(preferAbove ? aboveRelaxed : belowRelaxed);
+
+          if (bestVertH < 48) {
+            const tightMargin = Math.min(POPOVER_TIGHT_MARGIN, minMargin);
+            const tightAbove = Math.floor(
+              ballRect.top - POPOVER_TIGHT_GAP - tightMargin
+            );
+            const tightBelow = Math.floor(
+              vh - ballRect.bottom - POPOVER_TIGHT_GAP - tightMargin
+            );
+            const tightPreferAbove = tightAbove >= tightBelow;
+            const tightBest = tightPreferAbove ? tightAbove : tightBelow;
+            if (tightBest > bestVertH) {
+              bestVertGap = POPOVER_TIGHT_GAP;
+              bestVertMargin = tightMargin;
+              bestVertAbove = tightPreferAbove;
+              bestVertH = tightBest;
+            }
+          }
+
+          const pickLeftSide = spaceLeftRelaxed >= spaceRightRelaxed;
+          const bestSideW = Math.floor(
+            pickLeftSide ? spaceLeftRelaxed : spaceRightRelaxed
+          );
+          const bestSideH = Math.floor(minMarginMaxH);
+          const sideViable =
+            bestSideW >= effectiveW || (bestVertH < 72 && bestSideW >= 200);
+
+          if (sideViable && bestSideH > bestVertH) {
+            placement = pickLeftSide ? "left" : "right";
+            const sideW = Math.min(effectiveW, bestSideW);
+            if (sideW < effectiveW) {
+              maxWidth = sideW;
+              effectiveW = sideW;
+            }
+            const sideFull = pickLeftSide ? spaceLeftFull : spaceRightFull;
+            const sideGap =
+              sideFull >= effectiveW ? POPOVER_GAP : POPOVER_MIN_GAP;
+            usedHMargin = sideFull >= effectiveW ? margin : minMargin;
+            usedVMargin = minMargin;
+            maxHeight = Math.max(40, bestSideH);
+            const usedH = Math.min(cardH, maxHeight);
+            cardLeft = pickLeftSide
+              ? ballRect.left - sideGap - effectiveW
+              : ballRect.right + sideGap;
+            const minTop = usedVMargin;
+            const maxTop = Math.max(usedVMargin, vh - usedVMargin - usedH);
+            cardTop = Math.min(
+              maxTop,
+              Math.max(minTop, ballCenterY - usedH / 2)
+            );
+            alignLeft = !pickLeftSide;
+          } else {
+            placement = bestVertAbove ? "above" : "below";
+            usedVMargin = bestVertMargin;
+            maxHeight = Math.max(1, bestVertH);
+            const usedH = Math.min(cardH, maxHeight);
+            cardTop = bestVertAbove
+              ? ballRect.top - bestVertGap - usedH
+              : ballRect.bottom + bestVertGap;
+          }
+        }
+      }
+    }
+
+    const visibleH = maxHeight !== null ? Math.min(cardH, maxHeight) : cardH;
+    const finalMinX = usedHMargin;
+    const finalMaxX = Math.max(finalMinX, vw - finalMinX - effectiveW);
+    cardLeft = Math.min(finalMaxX, Math.max(finalMinX, cardLeft));
+
+    const finalMinY = usedVMargin;
+    const finalMaxY = Math.max(finalMinY, vh - finalMinY - visibleH);
+    cardTop = Math.min(finalMaxY, Math.max(finalMinY, cardTop));
+
+    const originX = Math.max(
+      0,
+      Math.min(effectiveW, Math.round(ballCenterX - cardLeft))
+    );
+    const originY = Math.max(
+      0,
+      Math.min(visibleH, Math.round(ballCenterY - cardTop))
+    );
+
+    return {
+      placement,
+      alignLeft,
+      left: cardLeft,
+      top: cardTop,
+      maxHeight,
+      maxWidth,
+      originX,
+      originY
+    };
+  }
+
   function updatePopoverPlacement() {
     if (!wrapperEl || !popoverEl) return;
-    const rect = wrapperEl.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const openLeftSide = centerX < 320;
-    const openBelow = rect.top < 200;
+    if (isUpdatingPopoverPlacement) return;
+    isUpdatingPopoverPlacement = true;
+    try {
+      const rect = wrapperEl.getBoundingClientRect();
+      if (!rect || (rect.width <= 0 && rect.height <= 0)) return;
+      const prevScrollTop = Number(popoverEl.scrollTop) || 0;
+      const vp = getViewportSize();
+      const margin = getPopoverMargin(vp.width, vp.height);
+      const maxAllowedWidth = Math.max(0, vp.width - margin * 2);
+      const compact = shouldUseCompactPopover(rect, vp.width, vp.height);
 
-    popoverEl.classList.toggle("align-left", openLeftSide);
-    popoverEl.classList.toggle("open-below", openBelow);
+      popoverEl.classList.toggle("is-compact", compact);
+
+      const size = measurePopoverNaturalSize(maxAllowedWidth);
+      const pos = computePopoverPlacement(
+        rect,
+        size.width,
+        size.height,
+        vp.width,
+        vp.height
+      );
+
+      popoverEl.classList.toggle("align-left", pos.alignLeft);
+      popoverEl.classList.toggle("open-below", pos.placement === "below");
+      popoverEl.classList.toggle("open-left", pos.placement === "left");
+      popoverEl.classList.toggle("open-right", pos.placement === "right");
+
+      const relLeft = Math.round((pos.left - rect.left) * 100) / 100;
+      const relTop = Math.round((pos.top - rect.top) * 100) / 100;
+
+      setStyleIfChanged(popoverEl, "left", relLeft + "px");
+      setStyleIfChanged(popoverEl, "top", relTop + "px");
+      setStyleIfChanged(popoverEl, "right", "auto");
+      setStyleIfChanged(popoverEl, "bottom", "auto");
+      setStyleIfChanged(
+        popoverEl,
+        "maxWidth",
+        pos.maxWidth !== null ? pos.maxWidth + "px" : size.maxWStr
+      );
+      setStyleIfChanged(
+        popoverEl,
+        "maxHeight",
+        pos.maxHeight !== null ? pos.maxHeight + "px" : ""
+      );
+      setStyleIfChanged(
+        popoverEl,
+        "transformOrigin",
+        pos.originX + "px " + pos.originY + "px"
+      );
+
+      if (prevScrollTop > 0) {
+        const nextScrollH = Number(popoverEl.scrollHeight);
+        const nextClientH = Number(popoverEl.clientHeight);
+        if (
+          Number.isFinite(nextScrollH) &&
+          Number.isFinite(nextClientH) &&
+          nextClientH > 0
+        ) {
+          const maxScrollTop = Math.max(0, nextScrollH - nextClientH);
+          const clampedScrollTop = Math.min(prevScrollTop, maxScrollTop);
+          if (popoverEl.scrollTop !== clampedScrollTop) {
+            popoverEl.scrollTop = clampedScrollTop;
+          }
+        }
+      }
+
+      const finalW = Number(popoverEl.offsetWidth);
+      const finalH = Number(popoverEl.offsetHeight);
+      if (
+        Number.isFinite(finalW) &&
+        finalW > 0 &&
+        Number.isFinite(finalH) &&
+        finalH > 0
+      ) {
+        lastResizeObserverSize = { w: finalW, h: finalH };
+      }
+    } finally {
+      isUpdatingPopoverPlacement = false;
+    }
+  }
+
+  function schedulePopoverPlacement() {
+    if (!wrapperEl || !popoverEl || !getPopoverOpenState() || isDragging) return;
+    if (placementRafPending) return;
+    placementRafPending = true;
+    const run = () => {
+      placementRafPending = false;
+      if (!wrapperEl || !popoverEl || !getPopoverOpenState() || isDragging) {
+        return;
+      }
+      updatePopoverPlacement();
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  }
+
+  function readResizeEntrySize(entry) {
+    if (entry && entry.borderBoxSize) {
+      const box = Array.isArray(entry.borderBoxSize)
+        ? entry.borderBoxSize[0]
+        : entry.borderBoxSize;
+      if (
+        box &&
+        typeof box.inlineSize === "number" &&
+        typeof box.blockSize === "number"
+      ) {
+        return { w: box.inlineSize, h: box.blockSize };
+      }
+    }
+    if (entry && entry.contentRect) {
+      return {
+        w: Number(entry.contentRect.width) || 0,
+        h: Number(entry.contentRect.height) || 0
+      };
+    }
+    return null;
+  }
+
+  function ensurePopoverResizeObserver() {
+    if (typeof ResizeObserver !== "function" || !popoverEl) return;
+    if (popoverResizeObserver && observedPopoverEl === popoverEl) return;
+    if (popoverResizeObserver) {
+      try {
+        popoverResizeObserver.disconnect();
+      } catch (_) {}
+    }
+    observedPopoverEl = popoverEl;
+    lastResizeObserverSize = null;
+    popoverResizeObserver = new ResizeObserver((entries) => {
+      if (!getPopoverOpenState() || isDragging || isUpdatingPopoverPlacement) {
+        return;
+      }
+      const entry = entries && entries.length > 0 ? entries[entries.length - 1] : null;
+      const next = readResizeEntrySize(entry);
+      if (!next) return;
+      if (
+        lastResizeObserverSize &&
+        Math.abs(next.w - lastResizeObserverSize.w) < 1 &&
+        Math.abs(next.h - lastResizeObserverSize.h) < 1
+      ) {
+        return;
+      }
+      lastResizeObserverSize = next;
+      schedulePopoverPlacement();
+    });
+    popoverResizeObserver.observe(popoverEl);
   }
 
   function showPopover() {
@@ -3713,9 +4492,9 @@
     }
     const wasOpen = getPopoverOpenState();
     checkRouteChange();
+    renderUI();
     updatePopoverPlacement();
     setPopoverOpen(true);
-    renderUI();
 
     if (!wasOpen) {
       const nowMs = Date.now();
@@ -3861,7 +4640,10 @@
       markSuppressNextClick();
     });
 
-    window.addEventListener("resize", applyPosition);
+    if (!windowResizeBound) {
+      windowResizeBound = true;
+      window.addEventListener("resize", applyPosition);
+    }
   }
 
   function persistCurrentPosition() {
@@ -3896,32 +4678,36 @@
       wrapperEl.style.top = "auto";
       wrapperEl.style.right = "26px";
       wrapperEl.style.bottom = "28px";
-      return;
+    } else {
+      const ox = Math.min(maxOffsetX, Math.max(margin, Number(ballPosition.offsetX) || 26));
+      const oy = Math.min(maxOffsetY, Math.max(margin, Number(ballPosition.offsetY) || 28));
+
+      if (ballPosition.corner.endsWith("r")) {
+        wrapperEl.style.right = ox + "px";
+        wrapperEl.style.left = "auto";
+      } else {
+        wrapperEl.style.left = ox + "px";
+        wrapperEl.style.right = "auto";
+      }
+
+      if (ballPosition.corner.startsWith("b")) {
+        wrapperEl.style.bottom = oy + "px";
+        wrapperEl.style.top = "auto";
+      } else {
+        wrapperEl.style.top = oy + "px";
+        wrapperEl.style.bottom = "auto";
+      }
     }
 
-    const ox = Math.min(maxOffsetX, Math.max(margin, Number(ballPosition.offsetX) || 26));
-    const oy = Math.min(maxOffsetY, Math.max(margin, Number(ballPosition.offsetY) || 28));
-
-    if (ballPosition.corner.endsWith("r")) {
-      wrapperEl.style.right = ox + "px";
-      wrapperEl.style.left = "auto";
-    } else {
-      wrapperEl.style.left = ox + "px";
-      wrapperEl.style.right = "auto";
-    }
-
-    if (ballPosition.corner.startsWith("b")) {
-      wrapperEl.style.bottom = oy + "px";
-      wrapperEl.style.top = "auto";
-    } else {
-      wrapperEl.style.top = oy + "px";
-      wrapperEl.style.bottom = "auto";
+    if (getPopoverOpenState()) {
+      schedulePopoverPlacement();
     }
   }
 
   // ---- Render Arcs, Mini Rings & Popover Values ---------------------------
   function updateGaugeVisual(arcNode, trackNode, pctTextNode, availPct, isMainArc) {
     if (!arcNode) return;
+    const t = getUiStrings();
 
     // 1. Unknown / Expired / Unconfirmed legacy state: hide foreground stroke, show neutral gray track
     if (availPct === null || availPct === undefined || !Number.isFinite(availPct)) {
@@ -3936,7 +4722,7 @@
         trackNode.style.stroke = "";
       }
       if (pctTextNode) {
-        pctTextNode.textContent = "--% 可用";
+        pctTextNode.textContent = t.pctUnknown;
         pctTextNode.style.color = "";
       }
       return;
@@ -3957,7 +4743,7 @@
         trackNode.style.stroke = "rgba(239, 68, 68, 0.38)";
       }
       if (pctTextNode) {
-        pctTextNode.textContent = "0% 可用";
+        pctTextNode.textContent = t.pctZero;
         pctTextNode.style.color = "#ef4444";
       }
       return;
@@ -3986,13 +4772,14 @@
       trackNode.style.stroke = "";
     }
     if (pctTextNode) {
-      pctTextNode.textContent = Math.round(clamped) + "% 可用";
+      pctTextNode.textContent = t.pctLeft(Math.round(clamped));
       pctTextNode.style.color = "";
     }
   }
 
   function renderUI() {
     if (!wrapperEl) return;
+    syncUiLocale(false);
     const nowMs = Date.now();
 
     if (refreshBtnEl) {
@@ -4025,6 +4812,7 @@
     if (syncStatusEl) {
       const status = formatSyncStatus(nowMs, shortInfo, weeklyInfo);
       syncStatusEl.textContent = status.text;
+      syncStatusEl.title = status.title || status.text;
       syncStatusEl.classList.toggle("is-warn", status.isWarn);
     }
 
@@ -4067,6 +4855,25 @@
         shortOlderThanWeekly
       );
     }
+
+    const contentKey =
+      currentLocale +
+      "|" +
+      (syncStatusEl ? syncStatusEl.textContent : "") +
+      "|" +
+      (weeklyPctTextEl ? weeklyPctTextEl.textContent : "") +
+      "|" +
+      (weeklyResetTextEl ? weeklyResetTextEl.textContent : "") +
+      "|" +
+      (shortPctTextEl ? shortPctTextEl.textContent : "") +
+      "|" +
+      (shortResetTextEl ? shortResetTextEl.textContent : "");
+    if (contentKey !== lastPopoverContentKey) {
+      lastPopoverContentKey = contentKey;
+      if (getPopoverOpenState()) {
+        schedulePopoverPlacement();
+      }
+    }
   }
 
   // ---- Lifecycle & Bootstrapping ------------------------------------------
@@ -4100,6 +4907,7 @@
   }
 
   function boot() {
+    ensureLocaleObserver();
     buildWidget();
     loadInitialState();
     postToBridge("bridge_ping");
@@ -4110,6 +4918,8 @@
       window.addEventListener(
         "load",
         () => {
+          ensureLocaleObserver();
+          syncUiLocale(true);
           scheduleThemeSync();
           syncUsagePageObserver();
         },
@@ -4119,16 +4929,17 @@
 
     window.addEventListener("popstate", checkRouteChange);
 
-    const bodyObserver = new MutationObserver(() => {
-      if (document.body) {
-        ensureThemeObservers();
-        if (!document.getElementById(HOST_ID)) {
-          buildWidget();
+    if (document.documentElement && typeof MutationObserver === "function") {
+      const bodyObserver = new MutationObserver(() => {
+        ensureLocaleObserver();
+        if (document.body) {
+          ensureThemeObservers();
+          if (!document.getElementById(HOST_ID)) {
+            buildWidget();
+          }
+          syncUsagePageObserver();
         }
-        syncUsagePageObserver();
-      }
-    });
-    if (document.documentElement) {
+      });
       bodyObserver.observe(document.documentElement, {
         childList: true,
         subtree: false
@@ -4146,6 +4957,8 @@
       if (document.visibilityState === "visible") {
         const nowMs = Date.now();
         checkRouteChange();
+        ensureLocaleObserver();
+        syncUiLocale(true);
         scheduleThemeSync();
         if (isUsagePagePath(location.pathname)) {
           scheduleUsageDomScan(200);
